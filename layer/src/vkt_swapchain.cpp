@@ -159,9 +159,9 @@ void drainDriverTimingsLocked(DeviceState* ds, SwapchainState* sc, uint64_t nowN
     if (outVrrStillActive) *outVrrStillActive = sc->pacer.isVrrActive();
     maybeRefreshCalibrationLocked(ds, sc, nowNs);
 
-    std::vector<GpuSubmitSample> gpuSamples;
-    ds->pacer.gpuTracker.harvest(ds, sc->calibClock, &gpuSamples);
-    for (const GpuSubmitSample& s : gpuSamples)
+    sc->harvestScratch.clear();
+    ds->pacer.gpuTracker.harvest(ds, sc->calibClock, &sc->harvestScratch);
+    for (const GpuSubmitSample& s : sc->harvestScratch)
         sc->gpuBusy.addSubmitSample(s);
 
     VkPastPresentationTimingEXT recs[kPastTimingBatchSize];
@@ -267,8 +267,8 @@ bool queryLocalTimeDomainId(DeviceState* ds, VkSwapchainKHR swapchain, uint64_t*
     return false;
 }
 
-void cancelScheduledPresents(const std::vector<std::shared_ptr<SwapchainState>>& scs,
-                             const std::vector<uint64_t>& ids, uint32_t count) {
+void cancelScheduledPresents(const std::shared_ptr<SwapchainState>* scs, const uint64_t* ids,
+                             uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
         if (ids[i] == 0) continue;
         std::lock_guard<std::mutex> lk(scs[i]->mtx);
@@ -345,16 +345,47 @@ struct SwapchainCreatePNextPatch {
 };
 
 // Rebuilds a VkPresentInfoKHR pNext chain without mutating caller memory and without
-// duplicating presentId2 / presentTimings / presentMode structs.
+// duplicating presentId2 / presentTimings / presentMode structs. Uses inline stack storage for
+// single-swapchain presents (zero heap allocations in the common case).
 struct PresentPNextPatcher {
     VkPresentInfoKHR info{};
     VkPresentId2KHR id2{};
     VkPresentTimingsInfoEXT timings{};
-    std::vector<VkPresentTimingInfoEXT> timingItems;
     VkSwapchainPresentModeInfoKHR modeInfo{};
-    std::vector<VkPresentModeKHR> modes;
-    std::vector<uint64_t> presentIds;
+
+    VkPresentTimingInfoEXT inlineTiming{};
+    VkPresentModeKHR inlineMode = VK_PRESENT_MODE_FIFO_KHR;
+    uint64_t inlinePresentId = 0;
+
+    std::vector<VkPresentTimingInfoEXT> timingVec;
+    std::vector<VkPresentModeKHR> modeVec;
+    std::vector<uint64_t> presentIdVec;
     std::vector<std::vector<uint8_t>> prefixCopies;
+
+    VkPresentTimingInfoEXT* timingData = nullptr;
+    VkPresentModeKHR* modeData = nullptr;
+    uint64_t* presentIdData = nullptr;
+
+    void prepareArrays(uint32_t count, const VkSwapchainPresentModeInfoKHR* origMode) {
+        if (count == 1) {
+            timingData = &inlineTiming;
+            presentIdData = &inlinePresentId;
+            inlinePresentId = 0;
+            if (origMode && origMode->swapchainCount == 1 && origMode->pPresentModes) {
+                inlineMode = origMode->pPresentModes[0];
+                modeData = &inlineMode;
+            }
+        } else {
+            timingVec.resize(count);
+            presentIdVec.assign(count, 0);
+            timingData = timingVec.data();
+            presentIdData = presentIdVec.data();
+            if (origMode && origMode->swapchainCount == count && origMode->pPresentModes) {
+                modeVec.assign(origMode->pPresentModes, origMode->pPresentModes + count);
+                modeData = modeVec.data();
+            }
+        }
+    }
 
     static size_t knownPresentNodeSize(VkStructureType st) {
         switch (st) {
@@ -652,7 +683,13 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
         return ds->drv.QueuePresentKHR(queue, pPresentInfo);
 
     const uint32_t count = pPresentInfo->swapchainCount;
-    std::vector<std::shared_ptr<SwapchainState>> scs(count);
+    std::shared_ptr<SwapchainState> inlineSc;
+    std::vector<std::shared_ptr<SwapchainState>> multiScs;
+    std::shared_ptr<SwapchainState>* scs = &inlineSc;
+    if (count > 1) {
+        multiScs.resize(count);
+        scs = multiScs.data();
+    }
     for (uint32_t i = 0; i < count; ++i) {
         scs[i] = findSwapchain(ds, pPresentInfo->pSwapchains[i]);
         // VUID-VkPresentTimingsInfoEXT-pSwapchains-12234 requires all swapchains to support timing.
@@ -682,14 +719,17 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
     if (!allVrrActive) return ds->drv.QueuePresentKHR(queue, pPresentInfo);
 
     PresentPNextPatcher patcher;
+    patcher.prepareArrays(count, origMode);
     bool needReplaceMode = false;
     bool needModifyIds = false;
-    std::vector<uint64_t> scheduledDriverIds(count, 0);
 
-    patcher.presentIds.assign(count, 0);
-    if (origMode && origMode->swapchainCount == count && origMode->pPresentModes)
-        patcher.modes.assign(origMode->pPresentModes, origMode->pPresentModes + count);
-    patcher.timingItems.resize(count);
+    uint64_t inlineDriverId = 0;
+    std::vector<uint64_t> multiDriverIds;
+    uint64_t* scheduledDriverIds = &inlineDriverId;
+    if (count > 1) {
+        multiDriverIds.assign(count, 0);
+        scheduledDriverIds = multiDriverIds.data();
+    }
 
     for (uint32_t i = 0; i < count; ++i) {
         SwapchainState* sc = scs[i].get();
@@ -703,8 +743,8 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
             return ds->drv.QueuePresentKHR(queue, pPresentInfo);
         }
 
-        if (origMode && i < patcher.modes.size() && patcher.modes[i] != VK_PRESENT_MODE_FIFO_KHR) {
-            patcher.modes[i] = VK_PRESENT_MODE_FIFO_KHR;
+        if (origMode && patcher.modeData && patcher.modeData[i] != VK_PRESENT_MODE_FIFO_KHR) {
+            patcher.modeData[i] = VK_PRESENT_MODE_FIFO_KHR;
             needReplaceMode = true;
         }
 
@@ -718,7 +758,7 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
         }
         sc->lastDriverPresentId = driverId;
         recordIdMapLocked(sc, appId, driverId);
-        patcher.presentIds[i] = driverId;
+        patcher.presentIdData[i] = driverId;
         scheduledDriverIds[i] = driverId;
 
         VkPresentStageFlagsEXT appStages = 0;
@@ -728,21 +768,21 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
             appTargetTime = origTimings->pTimingInfos[i].targetTime;
         }
         buildPresentTimingItem(sc, nowNs, driverId, appId, appStages, appTargetTime,
-                               &patcher.timingItems[i]);
+                               &patcher.timingData[i]);
     }
 
     const bool needAttachId2 = (origId2 == nullptr) || needModifyIds;
     patcher.id2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
     patcher.id2.swapchainCount = count;
-    patcher.id2.pPresentIds = patcher.presentIds.data();
+    patcher.id2.pPresentIds = patcher.presentIdData;
 
     patcher.timings.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
     patcher.timings.swapchainCount = count;
-    patcher.timings.pTimingInfos = patcher.timingItems.data();
+    patcher.timings.pTimingInfos = patcher.timingData;
 
     patcher.modeInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR;
     patcher.modeInfo.swapchainCount = count;
-    patcher.modeInfo.pPresentModes = patcher.modes.data();
+    patcher.modeInfo.pPresentModes = patcher.modeData;
 
     const VkPresentInfoKHR* submitInfo = pPresentInfo;
     if (patcher.build(pPresentInfo, origTimings, true, needAttachId2 ? origId2 : nullptr,

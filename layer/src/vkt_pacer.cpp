@@ -2,9 +2,7 @@
 #include "vkt_pacer.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
-#include <ctime>
 
 #include "vkt_constants.h"
 #include "vkt_util.h"
@@ -37,101 +35,6 @@ void fillFrametimeStats(const RollingRing<uint64_t, PacerCore::kStatWindow>& sam
 }
 
 } // namespace
-
-// ------------------------------------------------------------- CalibratedClock
-
-void CalibratedClock::update(uint64_t devTick, uint64_t monoNs, uint64_t maxDeviationNs,
-                             uint64_t nowNs) {
-    if (monoNs == 0 || maxDeviationNs > kMaxCalibDeviationNs) return;
-    refDevTick = devTick;
-    refDevNs = static_cast<uint64_t>(double(devTick) * double(timestampPeriod));
-    refMonoNs = monoNs;
-    lastCalibNs = nowNs;
-    valid = true;
-}
-
-uint64_t CalibratedClock::deviceTickToMono(uint64_t devTick) const {
-    if (devTick == 0 || !valid) return 0;
-    const int64_t tickDelta = static_cast<int64_t>(devTick - refDevTick);
-    const double deltaDouble = double(tickDelta) * double(timestampPeriod);
-    if (deltaDouble < -kMaxCalibDeltaDoubleNs || deltaDouble > kMaxCalibDeltaDoubleNs) return 0;
-    const int64_t mono = static_cast<int64_t>(refMonoNs) + static_cast<int64_t>(deltaDouble);
-    return mono > 0 ? static_cast<uint64_t>(mono) : 0;
-}
-
-uint64_t CalibratedClock::queueEndToMono(uint64_t rawQueueEndNs, VkTimeDomainKHR domain) const {
-    if (rawQueueEndNs == 0) return 0;
-    if (domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR ||
-        domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR)
-        return rawQueueEndNs;
-    if (!valid) return 0;
-    const int64_t deltaNs = static_cast<int64_t>(rawQueueEndNs - refDevNs);
-    if (deltaNs < -kMaxCalibDeltaNs || deltaNs > kMaxCalibDeltaNs) return 0;
-    const int64_t mono = static_cast<int64_t>(refMonoNs) + deltaNs;
-    return mono > 0 ? static_cast<uint64_t>(mono) : 0;
-}
-
-// ------------------------------------------------------------- AdaptiveSleeper
-
-void AdaptiveSleeper::configure(uint64_t spinUs) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    baseSpinNs_ = spinUs * kUs;
-    currentSpinNs_ = baseSpinNs_;
-    emaOvershootNs_ =
-        baseSpinNs_ > 0 ? std::min<uint64_t>(kSleeperDefaultOvershootNs, baseSpinNs_) : 0;
-}
-
-uint64_t AdaptiveSleeper::observedSpinNs() const {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return currentSpinNs_;
-}
-
-void AdaptiveSleeper::recordSleepOvershoot(uint64_t overshootNs) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (baseSpinNs_ == 0) return;
-    // Clamp extreme preemption spikes (e.g. debugger/suspend) so one stall does not pin spin high.
-    const uint64_t clamped = std::min<uint64_t>(overshootNs, kMaxAdaptiveSpinNs);
-    emaOvershootNs_ = emaUpdate(emaOvershootNs_, clamped, 3);
-    if (clamped > currentSpinNs_) {
-        currentSpinNs_ = std::min<uint64_t>(kMaxAdaptiveSpinNs, clamped + kSleeperSpikePadNs);
-    } else {
-        const uint64_t floor = std::max(baseSpinNs_, emaOvershootNs_ + kSleeperFloorPadNs);
-        currentSpinNs_ = decayToward(currentSpinNs_, floor, 4);
-    }
-}
-
-void AdaptiveSleeper::sleepUntil(uint64_t targetNs, const std::atomic<bool>* cancel) {
-    uint64_t now = monoNowNs();
-    if (now >= targetNs) return;
-
-    const uint64_t spinNs = observedSpinNs();
-    while (now + spinNs < targetNs) {
-        if (cancel && cancel->load(std::memory_order_acquire)) return;
-        const uint64_t coarseDeadline = targetNs - spinNs;
-        const uint64_t sliceDeadline =
-            (coarseDeadline - now > kMaxSleepSliceNs) ? (now + kMaxSleepSliceNs) : coarseDeadline;
-        struct timespec ts{};
-        ts.tv_sec = static_cast<time_t>(sliceDeadline / kSec);
-        ts.tv_nsec = static_cast<long>(sliceDeadline % kSec);
-        int rc = 0;
-        do {
-            if (cancel && cancel->load(std::memory_order_acquire)) return;
-            rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
-        } while (rc == EINTR);
-        now = monoNowNs();
-        if (sliceDeadline == coarseDeadline) {
-            recordSleepOvershoot(subSat(now, coarseDeadline));
-            break;
-        }
-    }
-
-    if (spinNs == 0) return;
-    while (now < targetNs) {
-        if (cancel && cancel->load(std::memory_order_acquire)) return;
-        cpuPause();
-        now = monoNowNs();
-    }
-}
 
 // ------------------------------------------------------------------- PacerCore
 
@@ -230,6 +133,9 @@ void PacerCore::reset() {
     learnedHeadroomFloorNs_ = compositorHeadroomNs_;
     headroomMissStreak_ = 0;
     headroomCleanStreak_ = 0;
+    jitOffsetNs_ = 0;
+    jitOffsetDownStreak_ = 0;
+    jitOffsetReleasing_ = false;
 
     std::fill(std::begin(frames_), std::end(frames_), FrameRecord{});
     ftSamples_.clear();
@@ -396,7 +302,6 @@ ScheduleDecision PacerCore::schedulePresent(uint64_t nowNs, uint64_t driverId, u
     rec.wakeNs = wakeRef;
     rec.submitNs = nowNs;
     rec.logicalTargetNs = out.logicalTargetNs;
-    rec.sentTargetNs = out.targetTimeNs;
     rec.appTargetTime = appTargetTime;
     rec.jitSleptNs = wakeSlept;
     rec.targetPeriodNs = curPeriod;
@@ -489,7 +394,7 @@ PacerCore::DemandTarget PacerCore::computeDesiredPeriod(const DeliveryState& dlv
 
     const double deadHigh = std::min(kGpuDeadbandHigh, gpuTargetBusy_ + 0.005);
     const double deadLow = std::max(0.86, gpuTargetBusy_ - kGpuDeadbandLowDelta);
-    const double attackAim = std::max(0.88, gpuTargetBusy_ - 0.005);
+    const double attackAim = std::max(0.875, gpuTargetBusy_ - 0.005);
     const double releaseAim = std::max(0.87, gpuTargetBusy_ - kGpuReleaseAimDelta);
     const double gpuEnvTarget =
         (gpu.activeEnvelopeNs > 0) ? (double(gpu.activeEnvelopeNs) / gpuTargetBusy_) : 0.0;
@@ -501,20 +406,23 @@ PacerCore::DemandTarget PacerCore::computeDesiredPeriod(const DeliveryState& dlv
     const bool queueSaturated = (u >= 0.945 && qDelay > kQueueDelayAttackNs) ||
                                 (u >= 0.89 && queueDelayEmaNs_ > kQueueDelayEmaAttackNs);
     const bool gpuEdgeMiss = (dlv.anyMiss && u >= 0.88 && gpuEnvTarget <= cur * 1.01);
+    const bool sustainedQueueKnee =
+        (u >= 0.88 && u < gpuTargetBusy_ && queueDelayEmaNs_ > kQueueDelayEmaAttackNs);
     const bool gpuOverloaded = (u > deadHigh) || queueSaturated || gpuEdgeMiss ||
                                (dlv.anyMiss && u >= 0.90) || (gpuEnvTarget > cur * 1.015);
     const bool serialDeliveryLimited = (effectivePipelineDepth() == 1 && lateDeliveryStreak_ >= 3);
     const bool gpuUnderloaded = (u < deadLow) && !queueSaturated && !queueHold;
 
-    if (gpuEdgeMiss) {
+    if (gpuEdgeMiss || sustainedQueueKnee) {
         gpuEdgeCleanStreak_ = 0;
         if (u < gpuTargetBusy_ && gpuEdgeCooldown_ == 0) {
-            const double targetStep = std::max(kGpuTargetFloor, gpuTargetBusy_ - 0.01);
-            const double cliffAim = std::max(kGpuTargetFloor, u + 0.01);
+            const double targetStep = std::max(kGpuTargetFloor, gpuTargetBusy_ - 0.015);
+            const double cliffAim =
+                std::max(kGpuTargetFloor, gpuEdgeMiss ? (u + 0.01) : (u - 0.005));
             gpuTargetBusy_ = std::min(targetStep, cliffAim);
             gpuEdgeCooldown_ = kGpuEdgeCooldownFrames;
         }
-    } else if (!dlv.anyMiss && !dlv.scanLate && !queueSaturated) {
+    } else if (!dlv.anyMiss && !dlv.scanLate && !queueSaturated && !queueHold) {
         gpuEdgeCleanStreak_++;
         if (gpuEdgeCleanStreak_ >= kGpuEdgeRecoveryFrames && gpuTargetBusy_ < kGpuTargetBusy) {
             gpuTargetBusy_ = std::min(kGpuTargetBusy, gpuTargetBusy_ + 0.005);
@@ -811,6 +719,58 @@ void PacerCore::updateHeadroom(const FrameRecord& rec, uint64_t scanoutNs, uint6
     }
 }
 
+void PacerCore::updateJitOffset(uint64_t dtNs, bool frameMissed) {
+    if (workSamples_.count() < 4 || workEnvelopeNs_ == 0) return;
+    const uint64_t curPeriod = periodFloorNs();
+    const uint64_t windowNs = uint64_t(effectivePipelineDepth()) * curPeriod;
+    const uint64_t rawNeededNs = workEnvelopeNs_ + effectiveHeadroomNs();
+    // Clamp to one pipeline window so loading/shader hitches never stall JIT recovery.
+    const uint64_t cappedNeededNs = (windowNs > 0) ? std::min(rawNeededNs, windowNs) : rawNeededNs;
+    if (windowNs > 0 && jitOffsetNs_ > windowNs) jitOffsetNs_ = windowNs;
+
+    if (jitOffsetNs_ == 0 || cappedNeededNs >= jitOffsetNs_) {
+        // Track upward increases immediately to preserve scanout margin.
+        jitOffsetNs_ = cappedNeededNs;
+        jitOffsetDownStreak_ = 0;
+        jitOffsetReleasing_ = false;
+        return;
+    }
+    if (frameMissed) {
+        jitOffsetDownStreak_ = 0;
+        jitOffsetReleasing_ = false;
+        return;
+    }
+
+    const uint64_t pctBand = (curPeriod * kJitOffsetDeadbandPct) / 100;
+    const uint64_t downBand =
+        std::clamp<uint64_t>(pctBand, kJitOffsetDeadbandMinNs, kJitOffsetDeadbandMaxNs);
+    const uint64_t dropNs = jitOffsetNs_ - cappedNeededNs;
+
+    if (!jitOffsetReleasing_) {
+        if (dropNs < downBand) {
+            jitOffsetDownStreak_ = 0;
+            return;
+        }
+        jitOffsetDownStreak_++;
+        if (jitOffsetDownStreak_ < kJitOffsetDownConfirmFrames) return;
+        jitOffsetReleasing_ = true;
+    }
+
+    const uint64_t stepRefNs = (dtNs > 0 && dtNs < 100 * kMs) ? dtNs : curPeriod;
+    const double stepSec = std::clamp(double(stepRefNs) * 1e-9, 0.002, 0.050);
+    // Tapered downward slew: gentle near equilibrium, faster after large post-load drops.
+    const double slew = std::clamp(double(dropNs) * 0.75, kJitOffsetReleaseSlewNsPerSec,
+                                   kJitOffsetMaxReleaseSlewNsPerSec);
+    const uint64_t maxStep = std::max<uint64_t>(1, static_cast<uint64_t>(slew * stepSec));
+    if (dropNs <= maxStep) {
+        jitOffsetNs_ = cappedNeededNs;
+        jitOffsetDownStreak_ = 0;
+        jitOffsetReleasing_ = false;
+    } else {
+        jitOffsetNs_ -= maxStep;
+    }
+}
+
 void PacerCore::recordScanoutInterval(uint64_t dtNs, int64_t scanErrNs) {
     if (dtNs > 0 && dtNs < kMaxFrametimeSampleNs) ftSamples_.push(dtNs);
     emaInitOrUpdate(scanErrEmaNs_, hasScanErrEma_, scanErrNs, 4);
@@ -888,6 +848,7 @@ void PacerCore::onPresentationFeedback(uint64_t driverId, uint64_t scanoutNs,
     updateHeadroom(rec, scanoutNs, gpuDoneMonoNs);
     const DynamicGpuMetrics gpu = gpuMetrics ? *gpuMetrics : DynamicGpuMetrics{};
     updateDynamicTarget(rec, dtNs, scanErrNs, gpuDoneMonoNs, frameMissed, gpu);
+    updateJitOffset(dtNs, frameMissed);
 }
 
 uint64_t PacerCore::computeJitWakeTime(uint64_t waitedDriverId, uint64_t nowNs, uint64_t timeoutNs,
@@ -906,21 +867,38 @@ uint64_t PacerCore::computeJitWakeTime(uint64_t waitedDriverId, uint64_t nowNs, 
 
     const uint32_t depth = effectivePipelineDepth();
     const uint64_t windowNs = uint64_t(depth) * curPeriod;
-    const uint64_t neededNs = workEnvelopeNs_ + effectiveHeadroomNs();
+    const uint64_t rawNeededNs = workEnvelopeNs_ + effectiveHeadroomNs();
+    const uint64_t neededNs = std::max(rawNeededNs, jitOffsetNs_);
     if (neededNs + 150 * kUs >= windowNs) return 0; // GPU/CPU-bound: zero sleep
 
-    // Anchor baseSlotNs strictly <= nowNs so early flips/wakes NEVER add extra sleep beyond
-    // (windowNs - neededNs) and cannot trigger miss/bias oscillation.
+    // Anchor to the waited frame's scheduled slot (absorbing small early-scanout jitter <=
+    // kJitEarlyWakeTolNs), clamping genuinely early wakes to nowNs to prevent sleep overshoot.
     uint64_t baseSlotNs = nowNs;
-    if (rec && rec->useTargetTime && rec->logicalTargetNs > 0 && rec->logicalTargetNs <= nowNs &&
-        (nowNs - rec->logicalTargetNs) < curPeriod) {
-        baseSlotNs = rec->logicalTargetNs;
+    bool genuinelyEarlyWake = false;
+    if (rec && rec->useTargetTime && rec->logicalTargetNs > 0) {
+        if (rec->logicalTargetNs <= nowNs) {
+            if ((nowNs - rec->logicalTargetNs) < curPeriod) baseSlotNs = rec->logicalTargetNs;
+        } else if ((rec->logicalTargetNs - nowNs) <= kJitEarlyWakeTolNs) {
+            baseSlotNs = rec->logicalTargetNs;
+        } else {
+            genuinelyEarlyWake = true;
+        }
     } else if (lastScanoutNs_ > 0 && lastScanoutNs_ <= nowNs &&
                (nowNs - lastScanoutNs_) < curPeriod) {
         baseSlotNs = lastScanoutNs_;
     }
 
-    const uint64_t targetSlotNs = baseSlotNs + windowNs;
+    uint64_t targetSlotNs = baseSlotNs + windowNs;
+    // Anchor frame (waitedDriverId + depth) to the committed lastTargetNs_ grid to avoid
+    // depth-x slew amplification and oversleeping during fast-attack ramps.
+    if (!genuinelyEarlyWake && lastTargetNs_ >= baseSlotNs && lastScheduledId_ >= waitedDriverId &&
+        waitedDriverId + depth > lastScheduledId_) {
+        const uint64_t stepsAhead = (waitedDriverId + depth) - lastScheduledId_;
+        const uint64_t gridSlotNs = lastTargetNs_ + stepsAhead * curPeriod;
+        if (gridSlotNs > baseSlotNs && gridSlotNs <= baseSlotNs + windowNs + curPeriod)
+            targetSlotNs = gridSlotNs;
+    }
+
     if (targetSlotNs <= neededNs) return 0;
     uint64_t wakeNs = targetSlotNs - neededNs;
     if (wakeNs <= nowNs + 100 * kUs) return 0;

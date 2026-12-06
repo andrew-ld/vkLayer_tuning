@@ -1,4 +1,4 @@
-// vkt_util.cpp -- logging, OS/clock/ioctl/environment helpers, and small Vulkan helpers.
+// vkt_util.cpp -- logging, OS/ioctl/environment helpers, and small Vulkan helpers.
 #include "vkt_util.h"
 
 #include <cctype>
@@ -8,12 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 #include "vkt_config.h"
-#include "vkt_constants.h"
 
 namespace vktuning {
 
@@ -37,12 +35,6 @@ void logMsg(const Config& cfg, const char* fmt, ...) {
 
 long currentPid() {
     return static_cast<long>(getpid());
-}
-
-uint64_t monoNowNs() {
-    struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return uint64_t(ts.tv_sec) * kSec + uint64_t(ts.tv_nsec);
 }
 
 bool drmIoctl(int fd, unsigned long req, void* arg) {

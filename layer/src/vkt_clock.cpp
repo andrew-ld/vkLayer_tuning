@@ -251,11 +251,6 @@ void SafetyClock::endSubmit(int qi, uint64_t submitIndex, bool succeeded, bool i
     });
 }
 
-void SafetyClock::onSubmitted(int qi, bool sparseActive, bool isSparseBind) {
-    const uint64_t idx = beginSubmit(qi, sparseActive, isSparseBind);
-    endSubmit(qi, idx, true, isSparseBind);
-}
-
 void SafetyClock::poll() {
     if (inFlight_.load(std::memory_order_acquire) == 0) return;
     if (!drv_ || !drv_->GetFenceStatus) return;

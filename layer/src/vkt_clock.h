@@ -63,7 +63,6 @@ public:
     // paths cannot race ahead of an in-progress submit.  Returns 0 when inactive.
     uint64_t beginSubmit(int qi, bool sparseActive, bool isSparseBind = false);
     void endSubmit(int qi, uint64_t submitIndex, bool succeeded, bool isSparseBind = false);
-    void onSubmitted(int qi, bool sparseActive, bool isSparseBind = false);
     void poll();
     // Exclusive bound: work stamped strictly below it has completed.
     uint64_t safeBound();
@@ -78,7 +77,7 @@ private:
     void destroyLaneLocked(QueueLane& lane);
     void pollLaneLocked(QueueLane& lane);
     void idleLaneLocked(QueueLane& lane);
-    ProbeSlot* findFreeSlotLocked(QueueLane& lane);
+    static ProbeSlot* findFreeSlotLocked(QueueLane& lane);
     ProbeSlot* waitOldestSlotLocked(QueueLane& lane);
     ProbeSlot* acquireSlotLocked(QueueLane& lane);
     void issueLocked(QueueProbe& q, bool isSparseBind, uint64_t submitIndex);

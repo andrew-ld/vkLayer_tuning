@@ -147,8 +147,6 @@ public:
                     uint32_t* z) const;
     void tileGeometry(uint32_t mip, uint32_t x, uint32_t y, uint32_t z, VkOffset3D* origin,
                       VkExtent3D* extent) const;
-    VkOffset3D tileOrigin(uint32_t page) const;
-    VkExtent3D tileExtent(uint32_t page) const;
 
 private:
     struct OpaquePage {

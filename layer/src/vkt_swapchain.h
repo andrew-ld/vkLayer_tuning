@@ -72,6 +72,7 @@ struct SwapchainState {
     IdMapEntry idMap[kIdMapSize]{};
     uint32_t idMapPos = 0;
     std::deque<ReplayTimingRecord> appReplayRing;
+    std::vector<GpuSubmitSample> harvestScratch;
 };
 
 struct PacerDeviceState {

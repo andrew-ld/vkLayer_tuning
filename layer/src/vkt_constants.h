@@ -106,20 +106,31 @@ inline constexpr int64_t kBiasOutlierNs = int64_t(4 * kMs);
 inline constexpr int64_t kBiasIntegralGainPct = 12;
 inline constexpr uint64_t kMinPresentLeadNs = 500 * kUs;
 
-// Auto JIT headroom bounds before target scanout.
+// Auto JIT headroom & wake-offset hysteresis bounds before target scanout.
 inline constexpr uint64_t kAutoHeadroomFloorNs = 2500 * kUs;
 inline constexpr uint64_t kMaxAutoHeadroomNs = 7000 * kUs;
 inline constexpr uint64_t kMaxLearnedHeadroomFloorNs = 4500 * kUs;
 inline constexpr uint64_t kMinWaitGapNs = 2000 * kUs;
 inline constexpr uint64_t kCompositorBiasHeadroomPadNs = 1000 * kUs;
 inline constexpr uint64_t kWorkEnvelopePadNs = 400 * kUs;
+inline constexpr uint64_t kJitEarlyWakeTolNs = 150 * kUs;
+inline constexpr uint64_t kJitOffsetDeadbandMinNs = 500 * kUs;
+inline constexpr uint64_t kJitOffsetDeadbandMaxNs = 1000 * kUs;
+inline constexpr uint32_t kJitOffsetDeadbandPct = 7;
+inline constexpr uint32_t kJitOffsetDownConfirmFrames = 30;
+inline constexpr double kJitOffsetReleaseSlewNsPerSec = 1.5 * double(kMs);
+inline constexpr double kJitOffsetMaxReleaseSlewNsPerSec = 15.0 * double(kMs);
 
-// Adaptive sleeper limits.
+// Adaptive sleeper & hardware timed-wait limits.
 inline constexpr uint64_t kSleeperDefaultOvershootNs = 80 * kUs;
 inline constexpr uint64_t kSleeperSpikePadNs = 150 * kUs;
 inline constexpr uint64_t kSleeperFloorPadNs = 100 * kUs;
 inline constexpr uint64_t kMaxAdaptiveSpinNs = 1500 * kUs;
 inline constexpr uint64_t kMaxSleepSliceNs = 50 * kMs;
+inline constexpr uint64_t kCpuTimedWaitMinNs = 3 * kUs;
+inline constexpr uint64_t kCpuTimedWaitGuardNs = 2 * kUs;
+inline constexpr uint64_t kMaxMwaitxTicks = 0x3FFFFFFFull;
+inline constexpr uint64_t kMaxTpauseTicks = 0x3FFFFFFFull;
 
 // Dynamic VRR ceiling guard band (~300 us floor).
 inline constexpr uint64_t kMinVrrCeilingMarginNs = 300 * kUs;
@@ -131,7 +142,7 @@ inline constexpr uint64_t kStartupWarmupFrames = 8;
 
 // 97% GPU-busy deadband controller and two-tier qDelay saturation knee.
 inline constexpr double kGpuTargetBusy = 0.97;
-inline constexpr double kGpuTargetFloor = 0.91;
+inline constexpr double kGpuTargetFloor = 0.88;
 inline constexpr double kGpuDeadbandHigh = 0.975;
 inline constexpr double kGpuDeadbandLowDelta = 0.018;
 inline constexpr double kGpuReleaseAimDelta = 0.010;

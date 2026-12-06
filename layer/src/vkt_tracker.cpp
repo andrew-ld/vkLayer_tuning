@@ -451,20 +451,6 @@ void Tracker::tileGeometry(uint32_t mip, uint32_t x, uint32_t y, uint32_t z, VkO
     }
 }
 
-VkOffset3D Tracker::tileOrigin(uint32_t page) const {
-    uint32_t m, l, x, y, z;
-    VkOffset3D o{0, 0, 0};
-    if (decodeTile(page, &m, &l, &x, &y, &z)) tileGeometry(m, x, y, z, &o, nullptr);
-    return o;
-}
-
-VkExtent3D Tracker::tileExtent(uint32_t page) const {
-    uint32_t m, l, x, y, z;
-    VkExtent3D e{1, 1, 1};
-    if (decodeTile(page, &m, &l, &x, &y, &z)) tileGeometry(m, x, y, z, nullptr, &e);
-    return e;
-}
-
 bool Tracker::filterImage(const VkSparseImageMemoryBind& bind, std::vector<RetainEvent>& retainOut,
                           bool noDefer) {
     if (!isImage || !trackingEnabled || pages.empty()) {

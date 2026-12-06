@@ -46,10 +46,10 @@ struct DriverFns {
     PFN_vkAllocateCommandBuffers AllocateCommandBuffers = nullptr;
     PFN_vkBeginCommandBuffer BeginCommandBuffer = nullptr;
     PFN_vkEndCommandBuffer EndCommandBuffer = nullptr;
-    PFN_vkCmdResetQueryPool CmdResetQueryPool = nullptr;
     PFN_vkCmdWriteTimestamp CmdWriteTimestamp = nullptr;
     PFN_vkCreateQueryPool CreateQueryPool = nullptr;
     PFN_vkDestroyQueryPool DestroyQueryPool = nullptr;
+    PFN_vkResetQueryPool ResetQueryPool = nullptr;
     PFN_vkGetQueryPoolResults GetQueryPoolResults = nullptr;
     PFN_vkCreateSemaphore CreateSemaphore = nullptr;
     PFN_vkDestroySemaphore DestroySemaphore = nullptr;

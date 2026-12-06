@@ -73,6 +73,8 @@ void wrapSubmitItems(const ItemT* firstItems, uint32_t firstCount, const ItemT* 
                      uint32_t lastCount, bool sameSubmit, const ItemT& beginItem,
                      const ItemT& endItem, std::vector<ItemT>* outFirst,
                      std::vector<ItemT>* outLast) {
+    outFirst->clear();
+    outLast->clear();
     if (sameSubmit) {
         outFirst->reserve(firstCount + 2);
         outFirst->push_back(beginItem);
@@ -92,7 +94,9 @@ void wrapSubmitItems(const ItemT* firstItems, uint32_t firstCount, const ItemT* 
 bool patchTimelineSignalV1(VkSubmitInfo* lastSub, VkSemaphore timelineSem, uint64_t sigVal,
                            std::vector<VkSemaphore>* sigSems, std::vector<uint64_t>* sigVals,
                            VkTimelineSemaphoreSubmitInfo* patchedTl,
+                           std::vector<const VkBaseInStructure*>* prefixScratch,
                            std::vector<std::vector<uint8_t>>* pnextCopies) {
+    sigSems->clear();
     sigSems->reserve(lastSub->signalSemaphoreCount + 1);
     if (lastSub->signalSemaphoreCount > 0 && lastSub->pSignalSemaphores)
         sigSems->insert(sigSems->end(), lastSub->pSignalSemaphores,
@@ -120,14 +124,15 @@ bool patchTimelineSignalV1(VkSubmitInfo* lastSub, VkSemaphore timelineSem, uint6
         patchedTl->pSignalSemaphoreValues = sigVals->data();
         patchedTl->pNext = origTl->pNext;
 
-        std::vector<const VkBaseInStructure*> prefix;
+        prefixScratch->clear();
         for (const auto* p = static_cast<const VkBaseInStructure*>(lastSub->pNext); p;
              p = p->pNext) {
             if (p == reinterpret_cast<const VkBaseInStructure*>(origTl)) break;
             if (knownSubmitPNextSize(p->sType) == 0) return false;
-            prefix.push_back(p);
+            prefixScratch->push_back(p);
         }
-        lastSub->pNext = copyPNextChain(prefix, patchedTl, knownSubmitPNextSize, pnextCopies);
+        lastSub->pNext =
+            copyPNextChain(*prefixScratch, patchedTl, knownSubmitPNextSize, pnextCopies);
     } else {
         patchedTl->signalSemaphoreValueCount = static_cast<uint32_t>(sigVals->size());
         patchedTl->pSignalSemaphoreValues = sigVals->data();
@@ -142,8 +147,8 @@ bool patchTimelineSignalV1(VkSubmitInfo* lastSub, VkSemaphore timelineSem, uint6
 
 bool hasTimestampDriverFns(const DriverFns& drv) {
     return drv.CreateCommandPool && drv.DestroyCommandPool && drv.AllocateCommandBuffers &&
-           drv.BeginCommandBuffer && drv.EndCommandBuffer && drv.CmdResetQueryPool &&
-           drv.CmdWriteTimestamp && drv.CreateQueryPool && drv.DestroyQueryPool &&
+           drv.BeginCommandBuffer && drv.EndCommandBuffer && drv.CmdWriteTimestamp &&
+           drv.CreateQueryPool && drv.DestroyQueryPool && drv.ResetQueryPool &&
            drv.GetQueryPoolResults && drv.CreateSemaphore && drv.DestroySemaphore &&
            drv.GetSemaphoreCounterValue;
 }
@@ -154,7 +159,6 @@ bool recordTimestampPair(DeviceState* ds, VkQueryPool qp, VkCommandBuffer beginC
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 
     if (ds->drv.BeginCommandBuffer(beginCb, &cbbi) != VK_SUCCESS) return false;
-    ds->drv.CmdResetQueryPool(beginCb, qp, slot * 2, 2);
     ds->drv.CmdWriteTimestamp(beginCb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, slot * 2);
     if (ds->drv.EndCommandBuffer(beginCb) != VK_SUCCESS) return false;
 
@@ -323,7 +327,7 @@ struct RawTsSample {
     bool hasExternalWaits = false;
 };
 
-struct QueueTsContext {
+struct alignas(64) QueueTsContext {
     static constexpr uint32_t kSlots = kTsRingSlots;
 
     std::mutex mtx;
@@ -337,6 +341,21 @@ struct QueueTsContext {
     std::vector<PendingTsSlot> slots;
     std::vector<uint64_t> rawTicksScratch;
     std::vector<RawTsSample> stashed;
+
+    // Reusable per-queue submit scratch buffers (guarded by mtx; zero steady-state heap allocs).
+    std::vector<VkSubmitInfo> v1SubmitsScratch;
+    std::vector<VkCommandBuffer> v1FirstCbsScratch;
+    std::vector<VkCommandBuffer> v1LastCbsScratch;
+    std::vector<VkSemaphore> v1SigSemsScratch;
+    std::vector<uint64_t> v1SigValsScratch;
+    std::vector<const VkBaseInStructure*> v1PnextPrefixScratch;
+    std::vector<std::vector<uint8_t>> v1PnextCopiesScratch;
+
+    std::vector<VkSubmitInfo2> v2SubmitsScratch;
+    std::vector<VkCommandBufferSubmitInfo> v2FirstCbsScratch;
+    std::vector<VkCommandBufferSubmitInfo> v2LastCbsScratch;
+    std::vector<VkSemaphoreSubmitInfo> v2SigSemsScratch;
+
     uint32_t head = 0;
     uint32_t tail = 0;
     uint64_t nextSignalVal = 0;
@@ -355,6 +374,8 @@ struct QueueTsContext {
         qpci.queryCount = kSlots * 2;
         if (ds->drv.CreateQueryPool(ds->device, &qpci, nullptr, &queryPool) != VK_SUCCESS)
             return false;
+
+        ds->drv.ResetQueryPool(ds->device, queryPool, 0, kSlots * 2);
 
         VkSemaphoreTypeCreateInfo stci{};
         stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
@@ -423,6 +444,7 @@ struct QueueTsContext {
                 if (stashed.size() < kMaxTsStash)
                     stashed.push_back(RawTsSample{t0, t1, sl.submitMonoNs, sl.hasExternalWaits});
             }
+            ds->drv.ResetQueryPool(ds->device, queryPool, startSlot * 2, chunk * 2);
             consumed += chunk;
         }
         head += consumed;
@@ -473,24 +495,33 @@ struct QueueTsContext {
 GpuTimestampTracker::GpuTimestampTracker() = default;
 GpuTimestampTracker::~GpuTimestampTracker() = default;
 
-std::shared_ptr<QueueTsContext>
-GpuTimestampTracker::getOrCreateQueueCtx(DeviceState* ds, VkQueue queue, uint32_t queueFamily) {
+QueueTsContext* GpuTimestampTracker::findQueueCtx(VkQueue queue) const {
+    QueueTsContext* found = nullptr;
+    queueReg_.find(keyOf(queue), [&found](const QueueTsSlot& slot) {
+        found = slot.ctx.load(std::memory_order_acquire);
+        return found != nullptr;
+    });
+    return found;
+}
+
+QueueTsContext* GpuTimestampTracker::getOrCreateQueueCtx(DeviceState* ds, VkQueue queue,
+                                                         uint32_t queueFamily) {
     if (!ds || queue == VK_NULL_HANDLE) return nullptr;
+    if (QueueTsContext* fast = findQueueCtx(queue)) return fast;
+
     if (queueFamily >= ds->queueFamilyCanTimestamp.size() ||
         !ds->queueFamilyCanTimestamp[queueFamily])
         return nullptr;
 
-    const uint64_t key = keyOf(queue);
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (destroyed_) return nullptr;
-        auto it = queues_.find(key);
-        if (it != queues_.end()) return it->second;
+        if (QueueTsContext* existing = findQueueCtx(queue)) return existing;
     }
 
     if (!hasTimestampDriverFns(ds->drv)) return nullptr;
 
-    auto ctx = std::make_shared<QueueTsContext>();
+    auto ctx = std::make_unique<QueueTsContext>();
     ctx->queue = queue;
     ctx->queueFamily = queueFamily;
     if (!ctx->init(ds)) {
@@ -503,12 +534,16 @@ GpuTimestampTracker::getOrCreateQueueCtx(DeviceState* ds, VkQueue queue, uint32_
         ctx->destroy(ds);
         return nullptr;
     }
-    auto [it, inserted] = queues_.emplace(key, ctx);
-    if (!inserted) {
+    if (QueueTsContext* existing = findQueueCtx(queue)) {
         ctx->destroy(ds);
-        return it->second;
+        return existing;
     }
-    return ctx;
+    QueueTsContext* raw = ctx.get();
+    ownedCtxs_.push_back(std::move(ctx));
+    queueReg_.insert(
+        keyOf(queue), [](const QueueTsSlot&) { return false; },
+        [raw](QueueTsSlot& slot) { slot.ctx.store(raw, std::memory_order_release); });
+    return raw;
 }
 
 VkResult GpuTimestampTracker::submitV1(DeviceState* ds, VkQueue queue, uint32_t queueFamily,
@@ -524,7 +559,7 @@ VkResult GpuTimestampTracker::submitV1(DeviceState* ds, VkQueue queue, uint32_t 
             [](const VkSubmitInfo& s) { return s.waitSemaphoreCount; }, &span))
         return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
 
-    std::shared_ptr<QueueTsContext> ctx = getOrCreateQueueCtx(ds, queue, queueFamily);
+    QueueTsContext* ctx = getOrCreateQueueCtx(ds, queue, queueFamily);
     if (!ctx) return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
 
     std::unique_lock<std::mutex> lk(ctx->mtx);
@@ -541,34 +576,31 @@ VkResult GpuTimestampTracker::submitV1(DeviceState* ds, VkQueue queue, uint32_t 
     const uint32_t slotIdx = ctx->tail % QueueTsContext::kSlots;
     const uint64_t sigVal = ctx->nextSignalVal + 1;
 
-    std::vector<VkSubmitInfo> submits(pSubmits, pSubmits + submitCount);
-    std::vector<VkCommandBuffer> firstCbs;
-    std::vector<VkCommandBuffer> lastCbs;
-    VkSubmitInfo& firstSub = submits[size_t(span.firstIdx)];
-    VkSubmitInfo& lastSub = submits[size_t(span.lastIdx)];
+    ctx->v1SubmitsScratch.assign(pSubmits, pSubmits + submitCount);
+    VkSubmitInfo& firstSub = ctx->v1SubmitsScratch[size_t(span.firstIdx)];
+    VkSubmitInfo& lastSub = ctx->v1SubmitsScratch[size_t(span.lastIdx)];
     wrapSubmitItems(firstSub.pCommandBuffers, firstSub.commandBufferCount, lastSub.pCommandBuffers,
                     lastSub.commandBufferCount, span.firstIdx == span.lastIdx,
-                    ctx->beginCbs[slotIdx], ctx->endCbs[slotIdx], &firstCbs, &lastCbs);
-    firstSub.commandBufferCount = static_cast<uint32_t>(firstCbs.size());
-    firstSub.pCommandBuffers = firstCbs.data();
+                    ctx->beginCbs[slotIdx], ctx->endCbs[slotIdx], &ctx->v1FirstCbsScratch,
+                    &ctx->v1LastCbsScratch);
+    firstSub.commandBufferCount = static_cast<uint32_t>(ctx->v1FirstCbsScratch.size());
+    firstSub.pCommandBuffers = ctx->v1FirstCbsScratch.data();
     if (span.firstIdx != span.lastIdx) {
-        lastSub.commandBufferCount = static_cast<uint32_t>(lastCbs.size());
-        lastSub.pCommandBuffers = lastCbs.data();
+        lastSub.commandBufferCount = static_cast<uint32_t>(ctx->v1LastCbsScratch.size());
+        lastSub.pCommandBuffers = ctx->v1LastCbsScratch.data();
     }
 
-    std::vector<VkSemaphore> sigSems;
-    std::vector<uint64_t> sigVals;
     VkTimelineSemaphoreSubmitInfo patchedTl{};
-    std::vector<std::vector<uint8_t>> pnextCopies;
-    if (!patchTimelineSignalV1(&lastSub, ctx->timelineSem, sigVal, &sigSems, &sigVals, &patchedTl,
-                               &pnextCopies)) {
+    if (!patchTimelineSignalV1(&lastSub, ctx->timelineSem, sigVal, &ctx->v1SigSemsScratch,
+                               &ctx->v1SigValsScratch, &patchedTl, &ctx->v1PnextPrefixScratch,
+                               &ctx->v1PnextCopiesScratch)) {
         droppedSubmits_.fetch_add(1, std::memory_order_relaxed);
         lk.unlock();
         return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
     }
 
     const uint64_t submitMono = monoNowNs();
-    const VkResult r = ds->drv.QueueSubmit(queue, submitCount, submits.data(), fence);
+    const VkResult r = ds->drv.QueueSubmit(queue, submitCount, ctx->v1SubmitsScratch.data(), fence);
     if (r == VK_SUCCESS) ctx->commitSlotLocked(slotIdx, sigVal, submitMono, span.hasExternalWaits);
     return r;
 }
@@ -587,7 +619,7 @@ VkResult GpuTimestampTracker::submitV2(DeviceState* ds, VkQueue queue, uint32_t 
             [](const VkSubmitInfo2& s) { return s.waitSemaphoreInfoCount; }, &span))
         return fn(queue, submitCount, pSubmits, fence);
 
-    std::shared_ptr<QueueTsContext> ctx = getOrCreateQueueCtx(ds, queue, queueFamily);
+    QueueTsContext* ctx = getOrCreateQueueCtx(ds, queue, queueFamily);
     if (!ctx) return fn(queue, submitCount, pSubmits, fence);
 
     std::unique_lock<std::mutex> lk(ctx->mtx);
@@ -611,39 +643,39 @@ VkResult GpuTimestampTracker::submitV2(DeviceState* ds, VkQueue queue, uint32_t 
     endInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
     endInfo.commandBuffer = ctx->endCbs[slotIdx];
 
-    std::vector<VkSubmitInfo2> submits(pSubmits, pSubmits + submitCount);
-    std::vector<VkCommandBufferSubmitInfo> firstCbs;
-    std::vector<VkCommandBufferSubmitInfo> lastCbs;
-    VkSubmitInfo2& firstSub = submits[size_t(span.firstIdx)];
-    VkSubmitInfo2& lastSub = submits[size_t(span.lastIdx)];
+    ctx->v2SubmitsScratch.assign(pSubmits, pSubmits + submitCount);
+    VkSubmitInfo2& firstSub = ctx->v2SubmitsScratch[size_t(span.firstIdx)];
+    VkSubmitInfo2& lastSub = ctx->v2SubmitsScratch[size_t(span.lastIdx)];
     wrapSubmitItems(firstSub.pCommandBufferInfos, firstSub.commandBufferInfoCount,
                     lastSub.pCommandBufferInfos, lastSub.commandBufferInfoCount,
-                    span.firstIdx == span.lastIdx, beginInfo, endInfo, &firstCbs, &lastCbs);
-    firstSub.commandBufferInfoCount = static_cast<uint32_t>(firstCbs.size());
-    firstSub.pCommandBufferInfos = firstCbs.data();
+                    span.firstIdx == span.lastIdx, beginInfo, endInfo, &ctx->v2FirstCbsScratch,
+                    &ctx->v2LastCbsScratch);
+    firstSub.commandBufferInfoCount = static_cast<uint32_t>(ctx->v2FirstCbsScratch.size());
+    firstSub.pCommandBufferInfos = ctx->v2FirstCbsScratch.data();
     if (span.firstIdx != span.lastIdx) {
-        lastSub.commandBufferInfoCount = static_cast<uint32_t>(lastCbs.size());
-        lastSub.pCommandBufferInfos = lastCbs.data();
+        lastSub.commandBufferInfoCount = static_cast<uint32_t>(ctx->v2LastCbsScratch.size());
+        lastSub.pCommandBufferInfos = ctx->v2LastCbsScratch.data();
     }
 
-    std::vector<VkSemaphoreSubmitInfo> sigSems;
-    sigSems.reserve(lastSub.signalSemaphoreInfoCount + 1);
+    ctx->v2SigSemsScratch.clear();
+    ctx->v2SigSemsScratch.reserve(lastSub.signalSemaphoreInfoCount + 1);
     if (lastSub.signalSemaphoreInfoCount > 0 && lastSub.pSignalSemaphoreInfos)
-        sigSems.insert(sigSems.end(), lastSub.pSignalSemaphoreInfos,
-                       lastSub.pSignalSemaphoreInfos + lastSub.signalSemaphoreInfoCount);
+        ctx->v2SigSemsScratch.insert(ctx->v2SigSemsScratch.end(), lastSub.pSignalSemaphoreInfos,
+                                     lastSub.pSignalSemaphoreInfos +
+                                         lastSub.signalSemaphoreInfoCount);
 
     VkSemaphoreSubmitInfo tlSig{};
     tlSig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     tlSig.semaphore = ctx->timelineSem;
     tlSig.value = sigVal;
     tlSig.stageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
-    sigSems.push_back(tlSig);
+    ctx->v2SigSemsScratch.push_back(tlSig);
 
-    lastSub.signalSemaphoreInfoCount = static_cast<uint32_t>(sigSems.size());
-    lastSub.pSignalSemaphoreInfos = sigSems.data();
+    lastSub.signalSemaphoreInfoCount = static_cast<uint32_t>(ctx->v2SigSemsScratch.size());
+    lastSub.pSignalSemaphoreInfos = ctx->v2SigSemsScratch.data();
 
     const uint64_t submitMono = monoNowNs();
-    const VkResult r = fn(queue, submitCount, submits.data(), fence);
+    const VkResult r = fn(queue, submitCount, ctx->v2SubmitsScratch.data(), fence);
     if (r == VK_SUCCESS) ctx->commitSlotLocked(slotIdx, sigVal, submitMono, span.hasExternalWaits);
     return r;
 }
@@ -651,14 +683,25 @@ VkResult GpuTimestampTracker::submitV2(DeviceState* ds, VkQueue queue, uint32_t 
 void GpuTimestampTracker::harvest(DeviceState* ds, const CalibratedClock& clock,
                                   std::vector<GpuSubmitSample>* out) {
     if (!ds || !out) return;
-    std::vector<std::shared_ptr<QueueTsContext>> snapshot;
+    QueueTsContext* stackSnap[16]{};
+    uint32_t stackCount = 0;
+    std::vector<QueueTsContext*> overflowSnap;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        snapshot.reserve(queues_.size());
-        for (const auto& kv : queues_)
-            if (kv.second) snapshot.push_back(kv.second);
+        if (destroyed_) return;
+        for (const auto& up : ownedCtxs_) {
+            if (!up) continue;
+            if (stackCount < 16)
+                stackSnap[stackCount++] = up.get();
+            else
+                overflowSnap.push_back(up.get());
+        }
     }
-    for (const auto& ctx : snapshot) {
+    for (uint32_t i = 0; i < stackCount; ++i) {
+        std::lock_guard<std::mutex> lk(stackSnap[i]->mtx);
+        stackSnap[i]->harvestLocked(ds, clock, out);
+    }
+    for (QueueTsContext* ctx : overflowSnap) {
         std::lock_guard<std::mutex> lk(ctx->mtx);
         ctx->harvestLocked(ds, clock, out);
     }
@@ -666,18 +709,17 @@ void GpuTimestampTracker::harvest(DeviceState* ds, const CalibratedClock& clock,
 
 void GpuTimestampTracker::destroy(DeviceState* ds) {
     enabled_.store(false, std::memory_order_release);
-    std::vector<std::shared_ptr<QueueTsContext>> toDestroy;
+    std::vector<QueueTsContext*> toDestroy;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         destroyed_ = true;
-        toDestroy.reserve(queues_.size());
-        for (auto& kv : queues_)
-            if (kv.second) toDestroy.push_back(std::move(kv.second));
-        queues_.clear();
+        toDestroy.reserve(ownedCtxs_.size());
+        for (const auto& up : ownedCtxs_)
+            if (up) toDestroy.push_back(up.get());
     }
     if (toDestroy.empty() || !ds) return;
     if (ds->drv.DeviceWaitIdle) ds->drv.DeviceWaitIdle(ds->device);
-    for (auto& ctx : toDestroy) {
+    for (QueueTsContext* ctx : toDestroy) {
         std::lock_guard<std::mutex> lk(ctx->mtx);
         ctx->destroy(ds);
     }

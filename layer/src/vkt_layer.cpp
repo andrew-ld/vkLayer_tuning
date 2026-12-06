@@ -129,8 +129,10 @@ struct DevicePacerCreatePatch {
     VkPhysicalDevicePresentWait2FeaturesKHR injectWait2{};
     VkPhysicalDevicePresentTimingFeaturesEXT injectTiming{};
     VkPhysicalDeviceTimelineSemaphoreFeatures injectTimeline{};
+    VkPhysicalDeviceHostQueryResetFeatures injectHostQueryReset{};
     bool eligible = false;
     bool timelineSemEnabled = false;
+    bool hostQueryResetEnabled = false;
     bool modified = false;
 
     void ensureExt(const char* extName) {
@@ -154,6 +156,7 @@ struct DevicePacerCreatePatch {
         injectWait2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
         injectTiming.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT;
         injectTimeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+        injectHostQueryReset.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
 
         if (!devCfg.paceEnabled || !hasSwapchainExt || !pacerPhysSupported(li, phys)) return origCi;
 
@@ -167,6 +170,8 @@ struct DevicePacerCreatePatch {
             origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
         const auto* appTlFeat = findPNext<VkPhysicalDeviceTimelineSemaphoreFeatures>(
             origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
+        const auto* appHqrFeat = findPNext<VkPhysicalDeviceHostQueryResetFeatures>(
+            origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES);
 
         const bool appBlocked =
             (appId2Feat && appId2Feat->presentId2 != VK_TRUE) ||
@@ -199,19 +204,37 @@ struct DevicePacerCreatePatch {
 
         if (appVk12Feat) {
             timelineSemEnabled = (appVk12Feat->timelineSemaphore == VK_TRUE);
-        } else if (appTlFeat) {
-            timelineSemEnabled = (appTlFeat->timelineSemaphore == VK_TRUE);
-        } else if (li->GetPhysicalDeviceFeatures2) {
-            VkPhysicalDeviceTimelineSemaphoreFeatures qTl{};
-            qTl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
-            VkPhysicalDeviceFeatures2 qf2{};
-            qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-            qf2.pNext = &qTl;
-            li->GetPhysicalDeviceFeatures2(phys, &qf2);
-            if (qTl.timelineSemaphore == VK_TRUE) {
-                injectTimeline.timelineSemaphore = VK_TRUE;
-                prependFeature(injectTimeline);
-                timelineSemEnabled = true;
+            hostQueryResetEnabled = (appVk12Feat->hostQueryReset == VK_TRUE);
+        } else {
+            if (appTlFeat) {
+                timelineSemEnabled = (appTlFeat->timelineSemaphore == VK_TRUE);
+            } else if (li->GetPhysicalDeviceFeatures2) {
+                VkPhysicalDeviceTimelineSemaphoreFeatures qTl{};
+                qTl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+                VkPhysicalDeviceFeatures2 qf2{};
+                qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                qf2.pNext = &qTl;
+                li->GetPhysicalDeviceFeatures2(phys, &qf2);
+                if (qTl.timelineSemaphore == VK_TRUE) {
+                    injectTimeline.timelineSemaphore = VK_TRUE;
+                    prependFeature(injectTimeline);
+                    timelineSemEnabled = true;
+                }
+            }
+            if (appHqrFeat) {
+                hostQueryResetEnabled = (appHqrFeat->hostQueryReset == VK_TRUE);
+            } else if (li->GetPhysicalDeviceFeatures2) {
+                VkPhysicalDeviceHostQueryResetFeatures qHqr{};
+                qHqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+                VkPhysicalDeviceFeatures2 qf2{};
+                qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                qf2.pNext = &qHqr;
+                li->GetPhysicalDeviceFeatures2(phys, &qf2);
+                if (qHqr.hostQueryReset == VK_TRUE) {
+                    injectHostQueryReset.hostQueryReset = VK_TRUE;
+                    prependFeature(injectHostQueryReset);
+                    hostQueryResetEnabled = true;
+                }
             }
         }
 
@@ -271,10 +294,10 @@ DriverFns loadDriverFns(PFN_vkGetDeviceProcAddr nextGDPA, VkDevice device) {
     loadDeviceFn(nextGDPA, device, "vkAllocateCommandBuffers", fns.AllocateCommandBuffers);
     loadDeviceFn(nextGDPA, device, "vkBeginCommandBuffer", fns.BeginCommandBuffer);
     loadDeviceFn(nextGDPA, device, "vkEndCommandBuffer", fns.EndCommandBuffer);
-    loadDeviceFn(nextGDPA, device, "vkCmdResetQueryPool", fns.CmdResetQueryPool);
     loadDeviceFn(nextGDPA, device, "vkCmdWriteTimestamp", fns.CmdWriteTimestamp);
     loadDeviceFn(nextGDPA, device, "vkCreateQueryPool", fns.CreateQueryPool);
     loadDeviceFn(nextGDPA, device, "vkDestroyQueryPool", fns.DestroyQueryPool);
+    loadDeviceFn(nextGDPA, device, "vkResetQueryPool", fns.ResetQueryPool);
     loadDeviceFn(nextGDPA, device, "vkGetQueryPoolResults", fns.GetQueryPoolResults);
     loadDeviceFn(nextGDPA, device, "vkCreateSemaphore", fns.CreateSemaphore);
     loadDeviceFn(nextGDPA, device, "vkDestroySemaphore", fns.DestroySemaphore);
@@ -293,8 +316,8 @@ bool hasPacerAndTsDriverFns(const DriverFns& fns) {
            fns.GetSwapchainTimingPropertiesEXT && fns.GetSwapchainTimeDomainPropertiesEXT &&
            fns.GetPastPresentationTimingEXT && fns.GetCalibratedTimestampsKHR &&
            fns.CreateCommandPool && fns.DestroyCommandPool && fns.AllocateCommandBuffers &&
-           fns.BeginCommandBuffer && fns.EndCommandBuffer && fns.CmdResetQueryPool &&
-           fns.CmdWriteTimestamp && fns.CreateQueryPool && fns.DestroyQueryPool &&
+           fns.BeginCommandBuffer && fns.EndCommandBuffer && fns.CmdWriteTimestamp &&
+           fns.CreateQueryPool && fns.DestroyQueryPool && fns.ResetQueryPool &&
            fns.GetQueryPoolResults && fns.CreateSemaphore && fns.DestroySemaphore &&
            fns.GetSemaphoreCounterValue;
 }
@@ -492,11 +515,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateDevice(VkPhysicalDevice physicalDevice,
         if (devCfg.paceCapIgnored)
             logMsg(ds->cfg,
                    "frame pacer: fixed FPS caps are unsupported; using dynamic auto pacing");
-        if (pacerPatch.eligible && pacerPatch.timelineSemEnabled && hasPacerAndTsDriverFns(fns) &&
-            hasTsQueue && pacerCaps.timestampBits == 64) {
+        if (pacerPatch.eligible && pacerPatch.timelineSemEnabled &&
+            pacerPatch.hostQueryResetEnabled && hasPacerAndTsDriverFns(fns) && hasTsQueue &&
+            pacerCaps.timestampBits == 64) {
             pacerCaps.supported = true;
             ds->pacer.gpuTracker.setEnabled(true);
-            logMsg(ds->cfg, "frame pacer active (dynamic auto VRR, 64-bit HW GPU timestamps)");
+            logMsg(ds->cfg, "frame pacer active (dynamic auto VRR, 64-bit HW GPU timestamps, "
+                            "hostQueryReset)");
         } else {
             ds->cfg.paceEnabled = false;
             pacerCaps.supported = false;

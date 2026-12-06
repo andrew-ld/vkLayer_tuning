@@ -1,4 +1,4 @@
-// vkt_util.h -- logging, OS/clock/file/env helpers, math, hashing, Vulkan helpers, and containers.
+// vkt_util.h -- logging, OS/file/env helpers, math, hashing, Vulkan helpers, and containers.
 #pragma once
 
 // XXH3 is compiled in rather than linked: the record hash runs once per bind
@@ -20,6 +20,8 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+#include "vkt_wait.h"
+
 namespace vktuning {
 
 struct Config;
@@ -29,9 +31,6 @@ struct Config;
 // Gated by VK_TUNING_LOG; only create and destroy paths log.
 void logMsg(const Config& cfg, const char* fmt, ...);
 long currentPid();
-
-// Monotonic host clock in nanoseconds (CLOCK_MONOTONIC).
-uint64_t monoNowNs();
 
 // Retrying kernel ioctl wrapper (retries on EINTR / EAGAIN).
 bool drmIoctl(int fd, unsigned long req, void* arg);
@@ -292,10 +291,6 @@ inline const void* copyPNextChain(const std::vector<const VkBaseInStructure*>& n
 }
 
 // ----------------------------------------------------------------- concurrency
-
-inline void cpuPause() {
-    __builtin_ia32_pause();
-}
 
 // Test-and-test-and-set spinlock with pause backoff for short critical sections.
 class SpinLock {

@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -47,8 +46,6 @@ public:
     // Commits a completed frame boundary at frameGpuEndMonoNs (e.g. QUEUE_OPERATIONS_END).
     // Returns updated telemetry integrating over the completed multi-frame window.
     GpuBusyTelemetry onFrameCompleted(uint64_t frameGpuEndMonoNs);
-
-    const GpuBusyTelemetry& current() const { return lastTelemetry_; }
 
     // Pure interval-union length of intervals clipped to [winStart, winEnd].
     uint64_t unionDurationInWindow(uint64_t winStart, uint64_t winEnd) const;
@@ -112,16 +109,21 @@ public:
     uint64_t droppedSubmits() const { return droppedSubmits_.load(std::memory_order_relaxed); }
 
 private:
-    std::shared_ptr<QueueTsContext> getOrCreateQueueCtx(DeviceState* ds, VkQueue queue,
-                                                        uint32_t queueFamily);
+    struct QueueTsSlot {
+        std::atomic<QueueTsContext*> ctx{nullptr};
+    };
+
+    QueueTsContext* findQueueCtx(VkQueue queue) const;
+    QueueTsContext* getOrCreateQueueCtx(DeviceState* ds, VkQueue queue, uint32_t queueFamily);
 
     std::atomic<bool> enabled_{false};
     std::atomic<uint32_t> activeVrrSwapchains_{0};
     std::atomic<uint64_t> droppedSubmits_{0};
 
+    HandleRegistry<QueueTsSlot, 16> queueReg_;
     std::mutex mtx_;
     bool destroyed_ = false;
-    std::unordered_map<uint64_t, std::shared_ptr<QueueTsContext>> queues_;
+    std::vector<std::unique_ptr<QueueTsContext>> ownedCtxs_;
 };
 
 } // namespace vktuning
