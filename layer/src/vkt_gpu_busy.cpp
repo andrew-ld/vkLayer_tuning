@@ -91,79 +91,96 @@ void wrapSubmitItems(const ItemT* firstItems, uint32_t firstCount, const ItemT* 
     outLast->push_back(endItem);
 }
 
-bool patchTimelineSignalV1(VkSubmitInfo* lastSub, VkSemaphore timelineSem, uint64_t sigVal,
-                           std::vector<VkSemaphore>* sigSems, std::vector<uint64_t>* sigVals,
-                           VkTimelineSemaphoreSubmitInfo* patchedTl,
-                           std::vector<const VkBaseInStructure*>* prefixScratch,
-                           std::vector<std::vector<uint8_t>>* pnextCopies) {
-    sigSems->clear();
-    sigSems->reserve(lastSub->signalSemaphoreCount + 1);
-    if (lastSub->signalSemaphoreCount > 0 && lastSub->pSignalSemaphores)
-        sigSems->insert(sigSems->end(), lastSub->pSignalSemaphores,
-                        lastSub->pSignalSemaphores + lastSub->signalSemaphoreCount);
-    sigSems->push_back(timelineSem);
+struct SafetySubmitScratch {
+    std::vector<VkSubmitInfo> v1Submits;
+    std::vector<VkSemaphore> v1SigSems;
+    std::vector<uint64_t> v1SigVals;
+    std::vector<const VkBaseInStructure*> v1PnextPrefix;
+    std::vector<std::vector<uint8_t>> v1PnextCopies;
 
-    sigVals->assign(sigSems->size(), 0);
-    sigVals->back() = sigVal;
+    std::vector<VkSubmitInfo2> v2Submits;
+    std::vector<VkSemaphoreSubmitInfo> v2SigSems;
+};
 
-    *patchedTl = VkTimelineSemaphoreSubmitInfo{};
-    patchedTl->sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+SafetySubmitScratch& safetyTls() {
+    static thread_local SafetySubmitScratch s;
+    return s;
+}
 
-    const auto* origTl = findPNext<VkTimelineSemaphoreSubmitInfo>(
-        lastSub->pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
-    if (origTl) {
-        if (origTl->signalSemaphoreValueCount > 0 && origTl->pSignalSemaphoreValues) {
-            const uint32_t copyN = std::min<uint32_t>(origTl->signalSemaphoreValueCount,
-                                                      lastSub->signalSemaphoreCount);
-            for (uint32_t i = 0; i < copyN; ++i)
-                (*sigVals)[i] = origTl->pSignalSemaphoreValues[i];
-        }
-        patchedTl->waitSemaphoreValueCount = origTl->waitSemaphoreValueCount;
-        patchedTl->pWaitSemaphoreValues = origTl->pWaitSemaphoreValues;
-        patchedTl->signalSemaphoreValueCount = static_cast<uint32_t>(sigVals->size());
-        patchedTl->pSignalSemaphoreValues = sigVals->data();
-        patchedTl->pNext = origTl->pNext;
+void appendSafetySignalV1(std::vector<VkSubmitInfo>& submits, const SafetySignal& sig,
+                          SafetySubmitScratch& ss, VkTimelineSemaphoreSubmitInfo* patchedTl,
+                          VkSemaphore* extraSemOut, uint64_t* extraValOut) {
+    appendTimelineSignalToBatch<VkSubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO>(
+        submits, sig.semaphore, sig.value, knownSubmitPNextSize, &ss.v1SigSems, &ss.v1SigVals,
+        patchedTl, &ss.v1PnextPrefix, &ss.v1PnextCopies, extraSemOut, extraValOut);
+}
 
-        prefixScratch->clear();
-        for (const auto* p = static_cast<const VkBaseInStructure*>(lastSub->pNext); p;
-             p = p->pNext) {
-            if (p == reinterpret_cast<const VkBaseInStructure*>(origTl)) break;
-            if (knownSubmitPNextSize(p->sType) == 0) return false;
-            prefixScratch->push_back(p);
-        }
-        lastSub->pNext =
-            copyPNextChain(*prefixScratch, patchedTl, knownSubmitPNextSize, pnextCopies);
-    } else {
-        patchedTl->signalSemaphoreValueCount = static_cast<uint32_t>(sigVals->size());
-        patchedTl->pSignalSemaphoreValues = sigVals->data();
-        patchedTl->pNext = lastSub->pNext;
-        lastSub->pNext = patchedTl;
-    }
+void appendSafetySignalV2(std::vector<VkSubmitInfo2>& submits, const SafetySignal& sig,
+                          SafetySubmitScratch& ss) {
+    if (sig.semaphore == VK_NULL_HANDLE || submits.empty()) return;
+    VkSubmitInfo2& back = submits.back();
+    ss.v2SigSems.clear();
+    ss.v2SigSems.reserve(back.signalSemaphoreInfoCount + 1);
+    if (back.signalSemaphoreInfoCount > 0 && back.pSignalSemaphoreInfos)
+        ss.v2SigSems.insert(ss.v2SigSems.end(), back.pSignalSemaphoreInfos,
+                            back.pSignalSemaphoreInfos + back.signalSemaphoreInfoCount);
 
-    lastSub->signalSemaphoreCount = static_cast<uint32_t>(sigSems->size());
-    lastSub->pSignalSemaphores = sigSems->data();
-    return true;
+    VkSemaphoreSubmitInfo tlSig{};
+    tlSig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    tlSig.semaphore = sig.semaphore;
+    tlSig.value = sig.value;
+    tlSig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    ss.v2SigSems.push_back(tlSig);
+
+    back.signalSemaphoreInfoCount = static_cast<uint32_t>(ss.v2SigSems.size());
+    back.pSignalSemaphoreInfos = ss.v2SigSems.data();
+}
+
+VkResult passThroughV1(DeviceState* ds, VkQueue queue, uint32_t submitCount,
+                       const VkSubmitInfo* pSubmits, VkFence fence, const SafetySignal& sig) {
+    if (sig.semaphore == VK_NULL_HANDLE || submitCount == 0 || !pSubmits)
+        return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
+
+    SafetySubmitScratch& ss = safetyTls();
+    ss.v1Submits.assign(pSubmits, pSubmits + submitCount);
+    VkTimelineSemaphoreSubmitInfo patchedTl{};
+    VkSemaphore extraSem = VK_NULL_HANDLE;
+    uint64_t extraVal = 0;
+    appendSafetySignalV1(ss.v1Submits, sig, ss, &patchedTl, &extraSem, &extraVal);
+    return ds->drv.QueueSubmit(queue, static_cast<uint32_t>(ss.v1Submits.size()),
+                               ss.v1Submits.data(), fence);
+}
+
+VkResult passThroughV2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits,
+                       VkFence fence, PFN_vkQueueSubmit2 fn, const SafetySignal& sig) {
+    if (sig.semaphore == VK_NULL_HANDLE || submitCount == 0 || !pSubmits)
+        return fn(queue, submitCount, pSubmits, fence);
+
+    SafetySubmitScratch& ss = safetyTls();
+    ss.v2Submits.assign(pSubmits, pSubmits + submitCount);
+    appendSafetySignalV2(ss.v2Submits, sig, ss);
+    return fn(queue, static_cast<uint32_t>(ss.v2Submits.size()), ss.v2Submits.data(), fence);
 }
 
 bool hasTimestampDriverFns(const DriverFns& drv) {
     return drv.CreateCommandPool && drv.DestroyCommandPool && drv.AllocateCommandBuffers &&
-           drv.BeginCommandBuffer && drv.EndCommandBuffer && drv.CmdWriteTimestamp &&
+           drv.BeginCommandBuffer && drv.EndCommandBuffer && drv.CmdWriteTimestamp2 &&
            drv.CreateQueryPool && drv.DestroyQueryPool && drv.ResetQueryPool &&
-           drv.GetQueryPoolResults && drv.CreateSemaphore && drv.DestroySemaphore &&
-           drv.GetSemaphoreCounterValue;
+           drv.GetQueryPoolResults;
 }
 
 bool recordTimestampPair(DeviceState* ds, VkQueryPool qp, VkCommandBuffer beginCb,
                          VkCommandBuffer endCb, uint32_t slot) {
     VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
 
     if (ds->drv.BeginCommandBuffer(beginCb, &cbbi) != VK_SUCCESS) return false;
-    ds->drv.CmdWriteTimestamp(beginCb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, slot * 2);
+    ds->drv.CmdWriteTimestamp2(beginCb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qp, slot * 2);
     if (ds->drv.EndCommandBuffer(beginCb) != VK_SUCCESS) return false;
 
     if (ds->drv.BeginCommandBuffer(endCb, &cbbi) != VK_SUCCESS) return false;
-    ds->drv.CmdWriteTimestamp(endCb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, slot * 2 + 1);
+    ds->drv.CmdWriteTimestamp2(endCb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, slot * 2 + 1);
     return ds->drv.EndCommandBuffer(endCb) == VK_SUCCESS;
 }
 
@@ -315,7 +332,6 @@ GpuBusyTelemetry GpuBusyAccumulator::onFrameCompleted(uint64_t frameGpuEndMonoNs
 // ---------------------------------------------------------- GpuTimestampTracker
 
 struct PendingTsSlot {
-    uint64_t signalVal = 0;
     uint64_t submitMonoNs = 0;
     bool hasExternalWaits = false;
 };
@@ -335,30 +351,24 @@ struct alignas(64) QueueTsContext {
     uint32_t queueFamily = 0;
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkQueryPool queryPool = VK_NULL_HANDLE;
-    VkSemaphore timelineSem = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> beginCbs;
     std::vector<VkCommandBuffer> endCbs;
     std::vector<PendingTsSlot> slots;
-    std::vector<uint64_t> rawTicksScratch;
+    // Pairs of (timestamp64, availability64) for up to kSlots * 2 queries.
+    std::vector<uint64_t> rawResultsScratch;
     std::vector<RawTsSample> stashed;
 
     // Reusable per-queue submit scratch buffers (guarded by mtx; zero steady-state heap allocs).
     std::vector<VkSubmitInfo> v1SubmitsScratch;
     std::vector<VkCommandBuffer> v1FirstCbsScratch;
     std::vector<VkCommandBuffer> v1LastCbsScratch;
-    std::vector<VkSemaphore> v1SigSemsScratch;
-    std::vector<uint64_t> v1SigValsScratch;
-    std::vector<const VkBaseInStructure*> v1PnextPrefixScratch;
-    std::vector<std::vector<uint8_t>> v1PnextCopiesScratch;
 
     std::vector<VkSubmitInfo2> v2SubmitsScratch;
     std::vector<VkCommandBufferSubmitInfo> v2FirstCbsScratch;
     std::vector<VkCommandBufferSubmitInfo> v2LastCbsScratch;
-    std::vector<VkSemaphoreSubmitInfo> v2SigSemsScratch;
 
     uint32_t head = 0;
     uint32_t tail = 0;
-    uint64_t nextSignalVal = 0;
     bool ready = false;
 
     bool init(DeviceState* ds) {
@@ -377,16 +387,6 @@ struct alignas(64) QueueTsContext {
 
         ds->drv.ResetQueryPool(ds->device, queryPool, 0, kSlots * 2);
 
-        VkSemaphoreTypeCreateInfo stci{};
-        stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
-        stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-        stci.initialValue = 0;
-        VkSemaphoreCreateInfo sci{};
-        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        sci.pNext = &stci;
-        if (ds->drv.CreateSemaphore(ds->device, &sci, nullptr, &timelineSem) != VK_SUCCESS)
-            return false;
-
         std::vector<VkCommandBuffer> allCbs(kSlots * 2, VK_NULL_HANDLE);
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -399,7 +399,7 @@ struct alignas(64) QueueTsContext {
         beginCbs.resize(kSlots, VK_NULL_HANDLE);
         endCbs.resize(kSlots, VK_NULL_HANDLE);
         slots.resize(kSlots);
-        rawTicksScratch.resize(kSlots * 2, 0);
+        rawResultsScratch.resize(kSlots * 4, 0);
         for (uint32_t i = 0; i < kSlots; ++i) {
             beginCbs[i] = allCbs[i * 2];
             endCbs[i] = allCbs[i * 2 + 1];
@@ -409,43 +409,40 @@ struct alignas(64) QueueTsContext {
         return true;
     }
 
-    // Drains all GPU-completed slots into `stashed` without losing samples even if the ring fills.
+    // Zero-syscall drain: reads host-mapped query pool availability in FIFO queue order and
+    // resets completed chunks on the CPU via vkResetQueryPool.
     void drainCompletedToStashLocked(DeviceState* ds) {
-        if (!ready || head == tail || !ds->drv.GetSemaphoreCounterValue ||
-            !ds->drv.GetQueryPoolResults)
-            return;
+        if (!ready || head == tail || !ds->drv.GetQueryPoolResults) return;
 
-        uint64_t doneVal = 0;
-        if (ds->drv.GetSemaphoreCounterValue(ds->device, timelineSem, &doneVal) != VK_SUCCESS)
-            return;
-
-        uint32_t readyCount = 0;
-        while (head + readyCount != tail &&
-               slots[(head + readyCount) % kSlots].signalVal <= doneVal)
-            readyCount++;
-        if (readyCount == 0) return;
-
-        // Read contiguous chunks (at most 2 across ring wrap). Timeline semaphore already confirms
-        // GPU completion for these slots, so WAIT_BIT prevents spurious VK_NOT_READY drops.
+        const uint32_t pending = tail - head;
         uint32_t consumed = 0;
-        while (consumed < readyCount) {
+        while (consumed < pending) {
             const uint32_t startSlot = (head + consumed) % kSlots;
-            const uint32_t chunk = std::min(readyCount - consumed, kSlots - startSlot);
+            const uint32_t chunk = std::min(pending - consumed, kSlots - startSlot);
             const VkResult r = ds->drv.GetQueryPoolResults(
-                ds->device, queryPool, startSlot * 2, chunk * 2, sizeof(uint64_t) * chunk * 2,
-                rawTicksScratch.data(), sizeof(uint64_t),
-                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            if (r != VK_SUCCESS) break;
+                ds->device, queryPool, startSlot * 2, chunk * 2, sizeof(uint64_t) * chunk * 4,
+                rawResultsScratch.data(), sizeof(uint64_t) * 2,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+            if (r != VK_SUCCESS && r != VK_NOT_READY) break;
+
+            uint32_t chunkReady = 0;
             for (uint32_t i = 0; i < chunk; ++i) {
-                const uint64_t t0 = rawTicksScratch[i * 2];
-                const uint64_t t1 = rawTicksScratch[i * 2 + 1];
+                const uint64_t t0 = rawResultsScratch[i * 4];
+                const uint64_t a0 = rawResultsScratch[i * 4 + 1];
+                const uint64_t t1 = rawResultsScratch[i * 4 + 2];
+                const uint64_t a1 = rawResultsScratch[i * 4 + 3];
+                if (a0 == 0 || a1 == 0) break;
+                chunkReady++;
                 if (t0 == 0 || t1 <= t0) continue;
                 const PendingTsSlot& sl = slots[(startSlot + i) % kSlots];
                 if (stashed.size() < kMaxTsStash)
                     stashed.push_back(RawTsSample{t0, t1, sl.submitMonoNs, sl.hasExternalWaits});
             }
-            ds->drv.ResetQueryPool(ds->device, queryPool, startSlot * 2, chunk * 2);
-            consumed += chunk;
+            if (chunkReady > 0) {
+                ds->drv.ResetQueryPool(ds->device, queryPool, startSlot * 2, chunkReady * 2);
+                consumed += chunkReady;
+            }
+            if (chunkReady < chunk) break;
         }
         head += consumed;
     }
@@ -470,22 +467,17 @@ struct alignas(64) QueueTsContext {
         return (tail - head) < kSlots;
     }
 
-    void commitSlotLocked(uint32_t slotIdx, uint64_t sigVal, uint64_t submitMono,
-                          bool hasExternalWaits) {
-        nextSignalVal = sigVal;
-        slots[slotIdx] = PendingTsSlot{sigVal, submitMono, hasExternalWaits};
+    void commitSlotLocked(uint32_t slotIdx, uint64_t submitMono, bool hasExternalWaits) {
+        slots[slotIdx] = PendingTsSlot{submitMono, hasExternalWaits};
         tail++;
     }
 
     void destroy(DeviceState* ds) {
         if (!ds) return;
-        if (timelineSem != VK_NULL_HANDLE && ds->drv.DestroySemaphore)
-            ds->drv.DestroySemaphore(ds->device, timelineSem, nullptr);
         if (queryPool != VK_NULL_HANDLE && ds->drv.DestroyQueryPool)
             ds->drv.DestroyQueryPool(ds->device, queryPool, nullptr);
         if (cmdPool != VK_NULL_HANDLE && ds->drv.DestroyCommandPool)
             ds->drv.DestroyCommandPool(ds->device, cmdPool, nullptr);
-        timelineSem = VK_NULL_HANDLE;
         queryPool = VK_NULL_HANDLE;
         cmdPool = VK_NULL_HANDLE;
         ready = false;
@@ -548,33 +540,32 @@ QueueTsContext* GpuTimestampTracker::getOrCreateQueueCtx(DeviceState* ds, VkQueu
 
 VkResult GpuTimestampTracker::submitV1(DeviceState* ds, VkQueue queue, uint32_t queueFamily,
                                        uint32_t submitCount, const VkSubmitInfo* pSubmits,
-                                       VkFence fence) {
+                                       VkFence fence, const SafetySignal& safetySig) {
     if (!isActive() || submitCount == 0 || !pSubmits)
-        return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
+        return passThroughV1(ds, queue, submitCount, pSubmits, fence, safetySig);
 
     SubmitSpan span{};
     if (!findSubmitSpan(
             submitCount, pSubmits, shouldSkipSubmitV1,
             [](const VkSubmitInfo& s) { return s.commandBufferCount; },
             [](const VkSubmitInfo& s) { return s.waitSemaphoreCount; }, &span))
-        return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
+        return passThroughV1(ds, queue, submitCount, pSubmits, fence, safetySig);
 
     QueueTsContext* ctx = getOrCreateQueueCtx(ds, queue, queueFamily);
-    if (!ctx) return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
+    if (!ctx) return passThroughV1(ds, queue, submitCount, pSubmits, fence, safetySig);
 
     std::unique_lock<std::mutex> lk(ctx->mtx);
     if (!ctx->ready) {
         lk.unlock();
-        return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
+        return passThroughV1(ds, queue, submitCount, pSubmits, fence, safetySig);
     }
     if (!ctx->ensureSlotLocked(ds)) {
         droppedSubmits_.fetch_add(1, std::memory_order_relaxed);
         lk.unlock();
-        return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
+        return passThroughV1(ds, queue, submitCount, pSubmits, fence, safetySig);
     }
 
     const uint32_t slotIdx = ctx->tail % QueueTsContext::kSlots;
-    const uint64_t sigVal = ctx->nextSignalVal + 1;
 
     ctx->v1SubmitsScratch.assign(pSubmits, pSubmits + submitCount);
     VkSubmitInfo& firstSub = ctx->v1SubmitsScratch[size_t(span.firstIdx)];
@@ -591,25 +582,26 @@ VkResult GpuTimestampTracker::submitV1(DeviceState* ds, VkQueue queue, uint32_t 
     }
 
     VkTimelineSemaphoreSubmitInfo patchedTl{};
-    if (!patchTimelineSignalV1(&lastSub, ctx->timelineSem, sigVal, &ctx->v1SigSemsScratch,
-                               &ctx->v1SigValsScratch, &patchedTl, &ctx->v1PnextPrefixScratch,
-                               &ctx->v1PnextCopiesScratch)) {
-        droppedSubmits_.fetch_add(1, std::memory_order_relaxed);
-        lk.unlock();
-        return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
-    }
+    VkSemaphore extraSem = VK_NULL_HANDLE;
+    uint64_t extraVal = 0;
+    if (safetySig.semaphore != VK_NULL_HANDLE)
+        appendSafetySignalV1(ctx->v1SubmitsScratch, safetySig, safetyTls(), &patchedTl, &extraSem,
+                             &extraVal);
 
     const uint64_t submitMono = monoNowNs();
-    const VkResult r = ds->drv.QueueSubmit(queue, submitCount, ctx->v1SubmitsScratch.data(), fence);
-    if (r == VK_SUCCESS) ctx->commitSlotLocked(slotIdx, sigVal, submitMono, span.hasExternalWaits);
+    const VkResult r =
+        ds->drv.QueueSubmit(queue, static_cast<uint32_t>(ctx->v1SubmitsScratch.size()),
+                            ctx->v1SubmitsScratch.data(), fence);
+    if (r == VK_SUCCESS) ctx->commitSlotLocked(slotIdx, submitMono, span.hasExternalWaits);
     return r;
 }
 
 VkResult GpuTimestampTracker::submitV2(DeviceState* ds, VkQueue queue, uint32_t queueFamily,
                                        uint32_t submitCount, const VkSubmitInfo2* pSubmits,
-                                       VkFence fence, PFN_vkQueueSubmit2 fn) {
+                                       VkFence fence, PFN_vkQueueSubmit2 fn,
+                                       const SafetySignal& safetySig) {
     if (!isActive() || submitCount == 0 || !pSubmits)
-        return fn(queue, submitCount, pSubmits, fence);
+        return passThroughV2(queue, submitCount, pSubmits, fence, fn, safetySig);
 
     SubmitSpan span{};
     if (!findSubmitSpan(
@@ -617,24 +609,23 @@ VkResult GpuTimestampTracker::submitV2(DeviceState* ds, VkQueue queue, uint32_t 
             [](const VkSubmitInfo2& s) { return (s.flags & VK_SUBMIT_PROTECTED_BIT) != 0; },
             [](const VkSubmitInfo2& s) { return s.commandBufferInfoCount; },
             [](const VkSubmitInfo2& s) { return s.waitSemaphoreInfoCount; }, &span))
-        return fn(queue, submitCount, pSubmits, fence);
+        return passThroughV2(queue, submitCount, pSubmits, fence, fn, safetySig);
 
     QueueTsContext* ctx = getOrCreateQueueCtx(ds, queue, queueFamily);
-    if (!ctx) return fn(queue, submitCount, pSubmits, fence);
+    if (!ctx) return passThroughV2(queue, submitCount, pSubmits, fence, fn, safetySig);
 
     std::unique_lock<std::mutex> lk(ctx->mtx);
     if (!ctx->ready) {
         lk.unlock();
-        return fn(queue, submitCount, pSubmits, fence);
+        return passThroughV2(queue, submitCount, pSubmits, fence, fn, safetySig);
     }
     if (!ctx->ensureSlotLocked(ds)) {
         droppedSubmits_.fetch_add(1, std::memory_order_relaxed);
         lk.unlock();
-        return fn(queue, submitCount, pSubmits, fence);
+        return passThroughV2(queue, submitCount, pSubmits, fence, fn, safetySig);
     }
 
     const uint32_t slotIdx = ctx->tail % QueueTsContext::kSlots;
-    const uint64_t sigVal = ctx->nextSignalVal + 1;
 
     VkCommandBufferSubmitInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
@@ -657,26 +648,13 @@ VkResult GpuTimestampTracker::submitV2(DeviceState* ds, VkQueue queue, uint32_t 
         lastSub.pCommandBufferInfos = ctx->v2LastCbsScratch.data();
     }
 
-    ctx->v2SigSemsScratch.clear();
-    ctx->v2SigSemsScratch.reserve(lastSub.signalSemaphoreInfoCount + 1);
-    if (lastSub.signalSemaphoreInfoCount > 0 && lastSub.pSignalSemaphoreInfos)
-        ctx->v2SigSemsScratch.insert(ctx->v2SigSemsScratch.end(), lastSub.pSignalSemaphoreInfos,
-                                     lastSub.pSignalSemaphoreInfos +
-                                         lastSub.signalSemaphoreInfoCount);
-
-    VkSemaphoreSubmitInfo tlSig{};
-    tlSig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    tlSig.semaphore = ctx->timelineSem;
-    tlSig.value = sigVal;
-    tlSig.stageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
-    ctx->v2SigSemsScratch.push_back(tlSig);
-
-    lastSub.signalSemaphoreInfoCount = static_cast<uint32_t>(ctx->v2SigSemsScratch.size());
-    lastSub.pSignalSemaphoreInfos = ctx->v2SigSemsScratch.data();
+    if (safetySig.semaphore != VK_NULL_HANDLE)
+        appendSafetySignalV2(ctx->v2SubmitsScratch, safetySig, safetyTls());
 
     const uint64_t submitMono = monoNowNs();
-    const VkResult r = fn(queue, submitCount, ctx->v2SubmitsScratch.data(), fence);
-    if (r == VK_SUCCESS) ctx->commitSlotLocked(slotIdx, sigVal, submitMono, span.hasExternalWaits);
+    const VkResult r = fn(queue, static_cast<uint32_t>(ctx->v2SubmitsScratch.size()),
+                          ctx->v2SubmitsScratch.data(), fence);
+    if (r == VK_SUCCESS) ctx->commitSlotLocked(slotIdx, submitMono, span.hasExternalWaits);
     return r;
 }
 

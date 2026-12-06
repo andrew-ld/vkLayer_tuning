@@ -55,9 +55,9 @@ void releaseQueues(const DeviceState* ds) {
         });
 }
 
-uint64_t beginSubmitted(const QueueInfo& qi, bool isSparseBind) {
+SafetySignal beginSubmitted(const QueueInfo& qi, bool isSparseBind) {
     DeviceState* ds = qi.ds;
-    if (!ds || !ds->cfg.enabled) return 0;
+    if (!ds || !ds->cfg.enabled) return {};
     const bool active = ds->sparseActive.load(std::memory_order_acquire) ||
                         ds->quarantineBytes.load(std::memory_order_relaxed) > 0 ||
                         ds->retainedBytesAtomic.load(std::memory_order_relaxed) > 0;

@@ -207,30 +207,35 @@ uint64_t CalibratedClock::queueEndToMono(uint64_t rawQueueEndNs, VkTimeDomainKHR
 // ------------------------------------------------------------- AdaptiveSleeper
 
 void AdaptiveSleeper::configure(uint64_t spinUs) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    baseSpinNs_ = spinUs * kUs;
-    currentSpinNs_ = baseSpinNs_;
-    emaOvershootNs_ =
-        baseSpinNs_ > 0 ? std::min<uint64_t>(kSleeperDefaultOvershootNs, baseSpinNs_) : 0;
-}
-
-uint64_t AdaptiveSleeper::observedSpinNs() const {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return currentSpinNs_;
+    const uint64_t base = spinUs * kUs;
+    baseSpinNs_.store(base, std::memory_order_relaxed);
+    currentSpinNs_.store(base, std::memory_order_relaxed);
+    emaOvershootNs_.store(base > 0 ? std::min<uint64_t>(kSleeperDefaultOvershootNs, base) : 0,
+                          std::memory_order_relaxed);
 }
 
 void AdaptiveSleeper::recordSleepOvershoot(uint64_t overshootNs) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (baseSpinNs_ == 0) return;
+    const uint64_t base = baseSpinNs_.load(std::memory_order_relaxed);
+    if (base == 0) return;
     // Clamp extreme preemption spikes (e.g. debugger/suspend) so one stall does not pin spin high.
     const uint64_t clamped = std::min<uint64_t>(overshootNs, kMaxAdaptiveSpinNs);
-    emaOvershootNs_ = emaUpdate(emaOvershootNs_, clamped, 3);
-    if (clamped > currentSpinNs_) {
-        currentSpinNs_ = std::min<uint64_t>(kMaxAdaptiveSpinNs, clamped + kSleeperSpikePadNs);
-    } else {
-        const uint64_t floor = std::max(baseSpinNs_, emaOvershootNs_ + kSleeperFloorPadNs);
-        currentSpinNs_ = decayToward(currentSpinNs_, floor, 4);
-    }
+
+    uint64_t prevEma = emaOvershootNs_.load(std::memory_order_relaxed);
+    uint64_t nextEma = 0;
+    do {
+        nextEma = emaUpdate(prevEma, clamped, 3);
+    } while (!emaOvershootNs_.compare_exchange_weak(prevEma, nextEma, std::memory_order_relaxed));
+
+    uint64_t cur = currentSpinNs_.load(std::memory_order_relaxed);
+    uint64_t nextCur = 0;
+    do {
+        if (clamped > cur) {
+            nextCur = std::min<uint64_t>(kMaxAdaptiveSpinNs, clamped + kSleeperSpikePadNs);
+        } else {
+            const uint64_t floor = std::max(base, nextEma + kSleeperFloorPadNs);
+            nextCur = decayToward(cur, floor, 4);
+        }
+    } while (!currentSpinNs_.compare_exchange_weak(cur, nextCur, std::memory_order_relaxed));
 }
 
 void AdaptiveSleeper::sleepUntil(uint64_t targetNs, const std::atomic<bool>* cancel) {

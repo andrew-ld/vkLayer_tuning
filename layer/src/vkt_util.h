@@ -106,6 +106,12 @@ inline uint32_t priorityToBits(float priority) {
     return bits;
 }
 
+inline float bitsToPriority(uint32_t bits) {
+    float priority = 0.5f;
+    std::memcpy(&priority, &bits, sizeof(priority));
+    return priority;
+}
+
 template <typename T> inline T subSat(T a, T b) {
     return a >= b ? (a - b) : T{0};
 }
@@ -288,6 +294,84 @@ inline const void* copyPNextChain(const std::vector<const VkBaseInStructure*>& n
                                reinterpret_cast<const VkBaseOutStructure*>(tail));
     }
     return storage->front().data();
+}
+
+// Appends a timeline semaphore signal `(timelineSem, sigVal)` to the last element of `batch`
+// (VkSubmitInfo or VkBindSparseInfo). If an unknown pNext node precedes an existing
+// VkTimelineSemaphoreSubmitInfo on the last element, leaves it untouched and appends a
+// signal-only element of type `kSType` to the same batch.
+template <typename SubmitT, VkStructureType kSType, typename SizeFn>
+inline void appendTimelineSignalToBatch(std::vector<SubmitT>& batch, VkSemaphore timelineSem,
+                                        uint64_t sigVal, SizeFn&& knownPNextSize,
+                                        std::vector<VkSemaphore>* sigSems,
+                                        std::vector<uint64_t>* sigVals,
+                                        VkTimelineSemaphoreSubmitInfo* patchedTl,
+                                        std::vector<const VkBaseInStructure*>* prefixScratch,
+                                        std::vector<std::vector<uint8_t>>* pnextCopies,
+                                        VkSemaphore* extraSemOut, uint64_t* extraValOut) {
+    if (timelineSem == VK_NULL_HANDLE || batch.empty()) return;
+    SubmitT* target = &batch.back();
+
+    sigSems->clear();
+    sigSems->reserve(target->signalSemaphoreCount + 1);
+    if (target->signalSemaphoreCount > 0 && target->pSignalSemaphores)
+        sigSems->insert(sigSems->end(), target->pSignalSemaphores,
+                        target->pSignalSemaphores + target->signalSemaphoreCount);
+    sigSems->push_back(timelineSem);
+
+    sigVals->assign(sigSems->size(), 0);
+    sigVals->back() = sigVal;
+
+    *patchedTl = VkTimelineSemaphoreSubmitInfo{};
+    patchedTl->sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+
+    const auto* origTl = findPNext<VkTimelineSemaphoreSubmitInfo>(
+        target->pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
+    if (origTl) {
+        if (origTl->signalSemaphoreValueCount > 0 && origTl->pSignalSemaphoreValues) {
+            const uint32_t copyN =
+                std::min<uint32_t>(origTl->signalSemaphoreValueCount, target->signalSemaphoreCount);
+            for (uint32_t i = 0; i < copyN; ++i)
+                (*sigVals)[i] = origTl->pSignalSemaphoreValues[i];
+        }
+        patchedTl->waitSemaphoreValueCount = origTl->waitSemaphoreValueCount;
+        patchedTl->pWaitSemaphoreValues = origTl->pWaitSemaphoreValues;
+        patchedTl->signalSemaphoreValueCount = static_cast<uint32_t>(sigVals->size());
+        patchedTl->pSignalSemaphoreValues = sigVals->data();
+        patchedTl->pNext = origTl->pNext;
+
+        prefixScratch->clear();
+        for (const auto* p = static_cast<const VkBaseInStructure*>(target->pNext); p;
+             p = p->pNext) {
+            if (p == reinterpret_cast<const VkBaseInStructure*>(origTl)) break;
+            if (knownPNextSize(p->sType) == 0) {
+                *extraSemOut = timelineSem;
+                *extraValOut = sigVal;
+                *patchedTl = VkTimelineSemaphoreSubmitInfo{};
+                patchedTl->sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                patchedTl->signalSemaphoreValueCount = 1;
+                patchedTl->pSignalSemaphoreValues = extraValOut;
+
+                SubmitT extra{};
+                extra.sType = kSType;
+                extra.pNext = patchedTl;
+                extra.signalSemaphoreCount = 1;
+                extra.pSignalSemaphores = extraSemOut;
+                batch.push_back(extra);
+                return;
+            }
+            prefixScratch->push_back(p);
+        }
+        target->pNext = copyPNextChain(*prefixScratch, patchedTl, knownPNextSize, pnextCopies);
+    } else {
+        patchedTl->signalSemaphoreValueCount = static_cast<uint32_t>(sigVals->size());
+        patchedTl->pSignalSemaphoreValues = sigVals->data();
+        patchedTl->pNext = target->pNext;
+        target->pNext = patchedTl;
+    }
+
+    target->signalSemaphoreCount = static_cast<uint32_t>(sigSems->size());
+    target->pSignalSemaphores = sigSems->data();
 }
 
 // ----------------------------------------------------------------- concurrency

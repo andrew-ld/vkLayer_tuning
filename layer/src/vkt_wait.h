@@ -3,7 +3,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <mutex>
 #include <vulkan/vulkan.h>
 
 #include "vkt_constants.h"
@@ -77,7 +76,7 @@ struct CalibratedClock {
 // Hybrid absolute-time sleeper: clock_nanosleep(TIMER_ABSTIME) with 1 ns timer slack for the
 // coarse wait, followed by a hardware timed wait (MONITORX/MWAITX or TPAUSE) and an invariant
 // RDTSCP precision tail for sub-microsecond accuracy with minimal SMT contention.
-// Thread-safe: state updates are guarded by mtx_ while sleeping/waiting runs lock-free.
+// Lock-free: all tuning state uses relaxed atomics on a single isolated cache line.
 class alignas(64) AdaptiveSleeper {
 public:
     void configure(uint64_t spinUs);
@@ -86,13 +85,12 @@ public:
     // Pure math helper exposed for deterministic host unit tests.
     void recordSleepOvershoot(uint64_t overshootNs);
 
-    uint64_t observedSpinNs() const;
+    uint64_t observedSpinNs() const { return currentSpinNs_.load(std::memory_order_relaxed); }
 
 private:
-    mutable std::mutex mtx_;
-    uint64_t baseSpinNs_ = kDefaultPaceSpinUs * kUs;
-    uint64_t currentSpinNs_ = kDefaultPaceSpinUs * kUs;
-    uint64_t emaOvershootNs_ = kSleeperDefaultOvershootNs;
+    std::atomic<uint64_t> baseSpinNs_{kDefaultPaceSpinUs * kUs};
+    std::atomic<uint64_t> currentSpinNs_{kDefaultPaceSpinUs * kUs};
+    std::atomic<uint64_t> emaOvershootNs_{kSleeperDefaultOvershootNs};
 };
 
 } // namespace vktuning

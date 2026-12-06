@@ -256,6 +256,10 @@ VkDeviceMemory tryPopReusableMemoryLocked(DeviceState* ds, const PoolKey& key, b
         deq.erase(deq.begin() + ptrdiff_t(i));
         it->second.quarantined = false;
         it->second.inPool = false;
+        if (ds->pageableMemoryEnabled && ds->drv.SetDeviceMemoryPriorityEXT &&
+            it->second.priorityBits != 0)
+            ds->drv.SetDeviceMemoryPriorityEXT(ds->device, h,
+                                               bitsToPriority(it->second.priorityBits));
         ds->quarantineBytes.fetch_sub(it->second.size, std::memory_order_relaxed);
         ds->stats.memoryReused++;
         ds->stats.reusedBytes.fetch_add(it->second.size, std::memory_order_relaxed);
@@ -276,6 +280,9 @@ void holdLocked(DeviceState* ds, VkDeviceMemory memory, MemoryRec& rec, bool poo
     rec.inPool = pool;
     rec.dirtyPool = false;
     if (pool) {
+        if (ds->pageableMemoryEnabled && ds->drv.SetDeviceMemoryPriorityEXT &&
+            rec.priorityBits != 0)
+            ds->drv.SetDeviceMemoryPriorityEXT(ds->device, memory, 0.0f);
         ds->quarantine.push_back(memory);
         PoolKey key{rec.typeIndex, rec.allocFlags, rec.priorityBits, rec.bdaAlignment, rec.size};
         ds->pools[key].push_back(memory);

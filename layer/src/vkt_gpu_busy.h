@@ -8,6 +8,7 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 
+#include "vkt_clock.h"
 #include "vkt_pacer.h"
 #include "vkt_util.h"
 
@@ -95,12 +96,14 @@ public:
     }
 
     VkResult submitV1(DeviceState* ds, VkQueue queue, uint32_t queueFamily, uint32_t submitCount,
-                      const VkSubmitInfo* pSubmits, VkFence fence);
+                      const VkSubmitInfo* pSubmits, VkFence fence,
+                      const SafetySignal& safetySig = {});
 
     VkResult submitV2(DeviceState* ds, VkQueue queue, uint32_t queueFamily, uint32_t submitCount,
-                      const VkSubmitInfo2* pSubmits, VkFence fence, PFN_vkQueueSubmit2 fn);
+                      const VkSubmitInfo2* pSubmits, VkFence fence, PFN_vkQueueSubmit2 fn,
+                      const SafetySignal& safetySig = {});
 
-    // Non-blocking poll of all tracked queues via vkGetSemaphoreCounterValue + GetQueryPoolResults.
+    // Non-blocking userspace poll of all tracked queues via GetQueryPoolResults(WITH_AVAILABILITY).
     void harvest(DeviceState* ds, const CalibratedClock& clock, std::vector<GpuSubmitSample>* out);
 
     // Waits device idle (if any queues were instrumented) and destroys all Vulkan objects.

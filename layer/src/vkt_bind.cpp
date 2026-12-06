@@ -38,6 +38,10 @@ struct Scratch {
     std::vector<Tracker*> opaqueTrackers;
     std::vector<RetainEvent> retains;
     std::vector<TouchedTracker> touchedTrackers;
+    std::vector<VkSemaphore> sigSems;
+    std::vector<uint64_t> sigVals;
+    std::vector<const VkBaseInStructure*> pnextPrefix;
+    std::vector<std::vector<uint8_t>> pnextCopies;
     uint64_t lastTouchedId = 0;
     int64_t retainedDelta = 0;
     uint64_t filtered = 0;
@@ -55,6 +59,10 @@ struct Scratch {
         opaqueTrackers.clear();
         retains.clear();
         touchedTrackers.clear();
+        sigSems.clear();
+        sigVals.clear();
+        pnextPrefix.clear();
+        pnextCopies.clear();
         lastTouchedId = 0;
         retainedDelta = 0;
         filtered = 0;
@@ -627,6 +635,19 @@ bool hasDeviceGroupBindInfo(const VkBindSparseInfo& in) {
     return findPNext(in.pNext, VK_STRUCTURE_TYPE_DEVICE_GROUP_BIND_SPARSE_INFO) != nullptr;
 }
 
+size_t knownBindSparsePNextSize(VkStructureType st) {
+    switch (st) {
+    case VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO:
+        return sizeof(VkTimelineSemaphoreSubmitInfo);
+    case VK_STRUCTURE_TYPE_DEVICE_GROUP_BIND_SPARSE_INFO:
+        return sizeof(VkDeviceGroupBindSparseInfo);
+    case VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT:
+        return sizeof(VkFrameBoundaryEXT);
+    default:
+        return 0;
+    }
+}
+
 bool batchUsesKey(uint64_t key, bool isImage, uint32_t bindInfoCount,
                   const VkBindSparseInfo* pBindInfo) {
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
@@ -1050,6 +1071,7 @@ bool prepareAndReserveScratch(uint32_t bindInfoCount, const VkBindSparseInfo* pB
     }
 
     s.clear();
+    s.infos.reserve(size_t(bindInfoCount) + 1);
     s.infos.resize(bindInfoCount);
     s.bufferInfos.reserve(totalBufferInfos);
     s.bufferBinds.reserve(totalBufferBinds);
@@ -1311,9 +1333,20 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
 
     VkResult r = VK_SUCCESS;
     if (!skipDriver) {
-        const uint64_t submitIdx = ds->clock.beginSubmit(clockSlot, true, true);
-        r = ds->drv.QueueBindSparse(queue, bindInfoCount, callInfos, fence);
-        ds->clock.endSubmit(clockSlot, submitIdx, r == VK_SUCCESS, true);
+        const SafetySignal sig = ds->clock.beginSubmit(clockSlot, true, true);
+        uint32_t callCount = bindInfoCount;
+        VkTimelineSemaphoreSubmitInfo patchedTl{};
+        VkSemaphore extraSem = VK_NULL_HANDLE;
+        uint64_t extraVal = 0;
+        if (sig.semaphore != VK_NULL_HANDLE) {
+            appendTimelineSignalToBatch<VkBindSparseInfo, VK_STRUCTURE_TYPE_BIND_SPARSE_INFO>(
+                s.infos, sig.semaphore, sig.value, knownBindSparsePNextSize, &s.sigSems, &s.sigVals,
+                &patchedTl, &s.pnextPrefix, &s.pnextCopies, &extraSem, &extraVal);
+            callCount = static_cast<uint32_t>(s.infos.size());
+            callInfos = s.infos.data();
+        }
+        r = ds->drv.QueueBindSparse(queue, callCount, callInfos, fence);
+        ds->clock.endSubmit(clockSlot, sig.value, r == VK_SUCCESS, true);
     }
 
     HotStatStripe& hs = ds->stats.local();

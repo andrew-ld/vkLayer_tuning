@@ -1,9 +1,9 @@
 // vkt_clock.h -- tracks when submitted GPU work has completed.
 //
 // Command submits (vkQueueSubmit/2) and sparse binds (vkQueueBindSparse) run on
-// independent timelines per queue, so each lane carries its own zero-command
-// fence probes.  Each queue probe has its own mutex so multi-queue submits do
-// not serialize against one another.
+// independent timelines per queue, so each lane carries a single Vulkan 1.2
+// timeline semaphore signaled directly on the application's own submit/bind.
+// Each queue probe has its own mutex so multi-queue submits never serialize.
 #pragma once
 
 #include <atomic>
@@ -21,27 +21,24 @@ namespace vktuning {
 struct DriverFns;
 
 enum class QueueKind : uint8_t {
-    Unknown = 0,    // queue family flags unavailable; submit probes still attempted
-    Submit = 1,     // supports vkQueueSubmit(q, 0, nullptr, fence)
-    SparseOnly = 2, // supports vkQueueBindSparse(q, 0, nullptr, fence) only
+    Unknown = 0,    // queue family flags unavailable; submit tracking still attempted
+    Submit = 1,     // supports vkQueueSubmit / vkQueueSubmit2
+    SparseOnly = 2, // supports vkQueueBindSparse only
 };
 
-struct ProbeSlot {
-    VkFence fence = VK_NULL_HANDLE;
-    uint64_t index = 0;
-    bool inFlight = false;
+struct SafetySignal {
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    uint64_t value = 0;
+    explicit operator bool() const { return value != 0; }
 };
 
 struct QueueLane {
-    static constexpr uint32_t kMaxSlots = kClockMaxLaneSlots;
-
-    std::vector<ProbeSlot> slots;
-    uint32_t next = 0;
-    uint32_t inFlightCount = 0;   // slots with inFlight == true
+    VkSemaphore timelineSem = VK_NULL_HANDLE;
     uint64_t safeIndex = 0;       // tracked submits <= safeIndex completed
     uint64_t lastSubmitIndex = 0; // highest succeeded submit index on this lane
     uint32_t pendingCalls = 0;    // active calls between beginSubmit and endSubmit
     uint64_t pendingIndex = 0;    // lowest index among active pendingCalls
+    bool inFlight = false;        // safeIndex < lastSubmitIndex
     bool broken = false;
 };
 
@@ -59,9 +56,10 @@ public:
     void destroy();
 
     int slot(VkQueue queue, QueueKind kind);
-    // Reserve an index before calling into the driver so concurrent release/free
-    // paths cannot race ahead of an in-progress submit.  Returns 0 when inactive.
-    uint64_t beginSubmit(int qi, bool sparseActive, bool isSparseBind = false);
+    // Reserve a monotonic index and obtain the lane's timeline semaphore before
+    // calling into the driver so concurrent release/free paths cannot race ahead
+    // of an in-progress submit.  Returns {} when inactive.
+    SafetySignal beginSubmit(int qi, bool sparseActive, bool isSparseBind = false);
     void endSubmit(int qi, uint64_t submitIndex, bool succeeded, bool isSparseBind = false);
     void poll();
     // Exclusive bound: work stamped strictly below it has completed.
@@ -75,12 +73,9 @@ private:
 
     void clearFastSlots();
     void destroyLaneLocked(QueueLane& lane);
+    void ensureLaneSemaphoreLocked(QueueLane& lane);
     void pollLaneLocked(QueueLane& lane);
     void idleLaneLocked(QueueLane& lane);
-    static ProbeSlot* findFreeSlotLocked(QueueLane& lane);
-    ProbeSlot* waitOldestSlotLocked(QueueLane& lane);
-    ProbeSlot* acquireSlotLocked(QueueLane& lane);
-    void issueLocked(QueueProbe& q, bool isSparseBind, uint64_t submitIndex);
 
     template <typename Fn> bool withProbe(int qi, Fn&& fn);
     template <typename Fn> bool forEachProbe(Fn&& fn);

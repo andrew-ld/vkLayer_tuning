@@ -20,8 +20,8 @@ bool findQueue(VkQueue queue, QueueInfo* out);
 void registerQueue(VkQueue queue, DeviceState* ds, uint32_t family, QueueKind kind);
 void releaseQueues(const DeviceState* ds);
 
-// Bracket driver queue submits so SafetyClock tracks in-progress work.
-uint64_t beginSubmitted(const QueueInfo& qi, bool isSparseBind = false);
+// Bracket driver queue submits so SafetyClock tracks in-progress work via timeline semaphore.
+SafetySignal beginSubmitted(const QueueInfo& qi, bool isSparseBind = false);
 void endSubmitted(const QueueInfo& qi, uint64_t submitIndex, bool succeeded,
                   bool isSparseBind = false);
 

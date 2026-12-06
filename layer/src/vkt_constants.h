@@ -49,8 +49,6 @@ inline constexpr size_t kPoolRetainKeys = 64;
 inline constexpr size_t kMaxFreePendingReleases = 64;
 inline constexpr uint64_t kMaxTilesPerRelease = 65536;
 inline constexpr size_t kRetainedCompactMin = 1024;
-inline constexpr uint32_t kClockMinRingSlots = 8;
-inline constexpr uint32_t kClockMaxLaneSlots = 4096;
 inline constexpr size_t kClockFastSlots = 64;
 
 // ------------------------------------------------------------ swapchain / sync

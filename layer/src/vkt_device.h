@@ -196,6 +196,7 @@ struct DeviceState : public MemRefSink {
     PFN_vkGetDeviceProcAddr nextGDPA = nullptr;
     std::vector<QueueKind> queueFamilyKinds;
     std::vector<bool> queueFamilyCanTimestamp;
+    bool pageableMemoryEnabled = false;
 
     // Read-mostly flags isolated from mutable locks and counters.
     alignas(64) std::atomic<bool> sparseActive{false};
