@@ -1,4 +1,4 @@
-// vkt_pacer.h -- closed-loop dynamic VRR hardware frame pacer and auto JIT latency controller.
+// vkt_pacer.h -- closed-loop dynamic VRR hardware frame pacer and auto JIT latency orchestrator.
 #pragma once
 
 #include <cstdint>
@@ -6,7 +6,10 @@
 
 #include "vkt_config.h"
 #include "vkt_constants.h"
+#include "vkt_control.h"
 #include "vkt_drm_vrr.h"
+#include "vkt_jit_ctrl.h"
+#include "vkt_rate_ctrl.h"
 #include "vkt_util.h"
 #include "vkt_wait.h"
 
@@ -88,14 +91,14 @@ struct PacerStatsSnapshot {
     bool btrActive = false;
 };
 
-// Deterministic dynamic VRR hardware frame-pacing controller: zero syscalls and zero Vulkan
-// calls inside so host tests can drive it at arbitrary synthetic timestamps.
+// Deterministic dynamic VRR hardware frame-pacing orchestrator composing PhaseGrid,
+// PeriodController, and JitLatencyController with zero syscalls and zero Vulkan calls.
 class PacerCore {
 public:
     static constexpr uint32_t kFrameRingSize = 128;
-    static constexpr uint32_t kWorkWindow = 64;
+    static constexpr uint32_t kWorkWindow = JitLatencyController::kWorkWindow;
     static constexpr uint32_t kStatWindow = 128;
-    static constexpr uint32_t kDtWindow = 32;
+    static constexpr uint32_t kDtWindow = PeriodController::kDtWindow;
     static constexpr uint32_t kWakeQueueSize = 8;
     static constexpr uint32_t kDepthWindow = 16;
 
@@ -132,16 +135,14 @@ public:
 
     PacerStatsSnapshot snapshot() const;
 
-    uint64_t periodFloorNs() const { return static_cast<uint64_t>(currentPeriodNs_); }
-    double currentTargetFps() const {
-        return currentPeriodNs_ > 0.0 ? (1e9 / currentPeriodNs_) : 0.0;
-    }
+    uint64_t periodFloorNs() const { return periodCtrl_.periodFloorNs(); }
+    double currentTargetFps() const { return periodCtrl_.currentTargetFps(); }
     bool isVrrActive() const { return vrrActive_; }
-    bool isBtrZone() const { return inBtrZone_; }
-    int64_t compositorBiasNs() const { return compositorBiasNs_; }
-    uint64_t workEnvelopeNs() const { return workEnvelopeNs_; }
-    uint64_t compositorHeadroomNs() const { return effectiveHeadroomNs(); }
-    uint64_t jitOffsetNs() const { return jitOffsetNs_; }
+    bool isBtrZone() const { return periodCtrl_.inBtrZone(); }
+    int64_t compositorBiasNs() const { return jitCtrl_.compositorBiasNs(); }
+    uint64_t workEnvelopeNs() const { return jitCtrl_.workEnvelopeNs(); }
+    uint64_t compositorHeadroomNs() const { return jitCtrl_.effectiveHeadroomNs(); }
+    uint64_t jitOffsetNs() const { return jitCtrl_.wakeOffsetNs(); }
     uint32_t pipelineDepth() const { return effectivePipelineDepth(); }
 
 private:
@@ -151,85 +152,28 @@ private:
         uint64_t sleptNs = 0;
     };
 
-    struct DeliveryState {
-        bool anyMiss = false;
-        bool scanLate = false;
-        bool gpuLateForTarget = false;
-        bool cpuSubmitLate = false;
-    };
-
-    struct DemandTarget {
-        double desiredNs = 0.0;
-        double unconstrainedNs = 0.0;
-        bool fastAttack = false;
-    };
-
     uint64_t computeCeilingPeriodNs() const;
-    uint64_t advanceGridStep();
-    void initPeriodFromCeiling();
     void popValidWakeEvent(uint64_t nowNs, uint64_t driverId, uint64_t* outWakeNs,
                            uint64_t* outSleptNs);
-    void scheduleTargetSlot(uint64_t nowNs, uint64_t curPeriod, ScheduleDecision* out,
-                            bool* outReanchoredLate);
     bool evaluateScanoutMiss(uint64_t driverId, const FrameRecord& rec, uint64_t scanoutNs,
                              int64_t* outScanErrNs);
-    void recordDeQueuedWork(const FrameRecord& rec, uint64_t scanoutNs, uint64_t gpuDoneMonoNs,
-                            const DynamicGpuMetrics* gpuMetrics);
-    DeliveryState assessDeliveryAndCpuBound(const FrameRecord& rec, uint64_t dtNs,
-                                            int64_t scanErrNs, uint64_t gpuDoneMonoNs,
-                                            bool frameMissed, const DynamicGpuMetrics& gpu);
-    DemandTarget computeDesiredPeriod(const DeliveryState& dlv, int64_t scanErrNs,
-                                      const DynamicGpuMetrics& gpu, double ceilNs);
-    void applyBtrHysteresis(const FrameRecord& rec, const DynamicGpuMetrics& gpu,
-                            DemandTarget* target);
-    void applyPeriodSlew(uint64_t dtNs, const DemandTarget& target, double ceilNs);
-    void updateDynamicTarget(const FrameRecord& rec, uint64_t dtNs, int64_t scanErrNs,
-                             uint64_t gpuDoneMonoNs, bool frameMissed,
-                             const DynamicGpuMetrics& gpu);
-    void updateCompositorBias(const FrameRecord& rec, uint64_t scanoutNs, uint64_t scanoutDtNs,
-                              uint64_t gpuDoneMonoNs);
-    void updateWorkEnvelope(uint64_t workNs);
-    void updateHeadroom(const FrameRecord& rec, uint64_t scanoutNs, uint64_t gpuDoneMonoNs);
-    void updateJitOffset(uint64_t dtNs, bool frameMissed);
     void recordScanoutInterval(uint64_t dtNs, int64_t scanErrNs);
     uint32_t effectivePipelineDepth() const;
-    uint64_t effectiveHeadroomNs() const;
-    uint64_t baseHeadroomNs() const;
 
     PacerConfig cfg_{};
     DisplayVrrInfo vrrInfo_{};
 
-    // Continuous dynamic target period (ns) + fractional accumulator for drift-free phase.
-    double currentPeriodNs_ = 0.0;
-    double fracAcc_ = 0.0;
-    bool periodInitialized_ = false;
+    // Composed mathematical subsystems.
+    PhaseGrid grid_{};
+    PeriodController periodCtrl_{};
+    JitLatencyController jitCtrl_{};
 
-    // Dynamic controller state (97% GPU target + CPU-bound guard + kernel BTR hysteresis).
-    DynamicGpuMetrics lastGpuMetrics_{};
-    uint64_t gpuActiveEmaNs_ = 0;
-    bool hasGpuActiveEma_ = false;
-    RollingRing<uint64_t, kDtWindow> recentDt_{};
-    uint32_t cleanReleaseStreak_ = 0;
-    uint32_t lateDeliveryStreak_ = 0;
-    uint32_t cpuBoundStreak_ = 0;
-    uint32_t gpuEdgeCleanStreak_ = 0;
-    uint32_t gpuEdgeCooldown_ = 0;
-    uint64_t queueDelayEmaNs_ = 0;
-    double gpuTargetBusy_ = kGpuTargetBusy;
-    bool cpuBoundActive_ = false;
-    bool inBtrZone_ = false;
-    uint32_t btrEnterStreak_ = 0;
-    uint32_t btrExitStreak_ = 0;
-    bool btrExitFastRamp_ = false;
+    // Display timing & VRR state.
+    uint64_t refreshDurationNs_ = 0;
+    uint64_t steadyAbsErrEmaNs_ = 0;
+    bool vrrActive_ = true;
 
-    // Display properties from VkSwapchainTimingPropertiesEXT / DRM CRTC.
-    uint64_t refreshDurationNs_ = 0; // T_min (fastest refresh period)
-    uint64_t steadyAbsErrEmaNs_ = 0; // outlier-free scanout error EMA for VRR ceiling margin
-    bool vrrActive_ = true;          // cleared on fixed-refresh output (wp_presentation v3 or DRM)
-
-    // Target scanout grid & 1-to-1 wait->present FIFO correlation queue.
-    bool anchored_ = false;
-    uint64_t lastTargetNs_ = 0;
+    // Present/wait FIFO correlation & pipeline depth.
     uint64_t lastScanoutNs_ = 0;
     uint64_t lastScheduledId_ = 0;
     uint64_t lastCompletedId_ = 0;
@@ -239,37 +183,17 @@ private:
     uint32_t wakeCount_ = 0;
     RollingRing<uint8_t, kDepthWindow> depthSamples_{};
 
-    // Compositor VRR early-commit bias controller.
-    bool biasInitialized_ = false;
-    int64_t compositorBiasNs_ = 0;
-    int64_t errHist_[3]{0, 0, 0};
-    uint32_t errHistCount_ = 0;
-
-    // Auto JIT work envelope, compositor headroom, and latched phase offset.
-    RollingRing<uint64_t, kWorkWindow> workSamples_{};
-    uint64_t workEnvelopeNs_ = 0;
-    uint64_t compositorHeadroomNs_ = kAutoHeadroomFloorNs;
-    uint64_t learnedHeadroomFloorNs_ = kAutoHeadroomFloorNs;
-    uint32_t headroomMissStreak_ = 0;
-    uint32_t headroomCleanStreak_ = 0;
-    uint64_t jitOffsetNs_ = 0;
-    uint32_t jitOffsetDownStreak_ = 0;
-    bool jitOffsetReleasing_ = false;
-
     // Rolling frametime & feedback statistics.
     FrameRecord frames_[kFrameRingSize]{};
     RollingRing<uint64_t, kStatWindow> ftSamples_{};
     int64_t scanErrEmaNs_ = 0;
     bool hasScanErrEma_ = false;
-    uint64_t gpuWorkEmaNs_ = 0;
-    bool hasGpuWorkEma_ = false;
     uint64_t jitDelayEmaNs_ = 0;
     uint64_t observedSpinTailNs_ = kDefaultPaceSpinUs * kUs;
 
     uint64_t pacedFrames_ = 0;
     uint64_t feedbackFrames_ = 0;
     uint64_t missedTargets_ = 0;
-    uint64_t reanchors_ = 0;
 };
 
 } // namespace vktuning

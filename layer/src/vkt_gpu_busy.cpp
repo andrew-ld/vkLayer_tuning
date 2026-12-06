@@ -188,12 +188,22 @@ bool recordTimestampPair(DeviceState* ds, VkQueryPool qp, VkCommandBuffer beginC
 
 // ----------------------------------------------------------- GpuBusyAccumulator
 
+GpuBusyAccumulator::GpuBusyAccumulator() {
+    // Rolling median (P50) over 16 frames tracks sustained GPU frame time without upward
+    // quantile bias while rejecting single-frame spikes and decaying promptly when load drops.
+    EnvelopeTracker<kBusyWindow>::Params ep{};
+    ep.percentile = 50;
+    ep.pad = 0;
+    ep.decayShift = 2;
+    ep.attackRawSample = false;
+    activeEnvelope_.configure(ep);
+}
+
 void GpuBusyAccumulator::reset() {
     intervals_.clear();
     frameEnds_.clear();
     lastFrameEndNs_ = 0;
-    frameActiveSamples_.clear();
-    activeEnvelopeNs_ = 0;
+    activeEnvelope_.reset();
     dampedQueueDelayNs_ = 0;
     lastTelemetry_ = GpuBusyTelemetry{};
 }
@@ -272,18 +282,6 @@ void GpuBusyAccumulator::updateDampedQueueDelay(uint64_t prevEnd, uint64_t frame
     }
 }
 
-void GpuBusyAccumulator::updateActiveEnvelope(uint64_t frameActive) {
-    if (frameActive == 0) return;
-    frameActiveSamples_.push(frameActive);
-    // P65 over a compact 16-frame window tracks sustained GPU load and reacts quickly to
-    // real scene cuts without letting isolated depth>=2 framing/qDelay spikes drag FPS down.
-    const uint64_t targetEnv = frameActiveSamples_.percentile(65);
-    if (activeEnvelopeNs_ == 0 || targetEnv > activeEnvelopeNs_)
-        activeEnvelopeNs_ = targetEnv;
-    else
-        activeEnvelopeNs_ = decayToward(activeEnvelopeNs_, targetEnv, 3);
-}
-
 uint64_t GpuBusyAccumulator::selectBusyWindowStart(uint64_t prevEnd, uint64_t frameEnd) const {
     // Choose a complete-frame window [winStart, frameEnd] spanning ~180 ms
     // (capped at kMaxBusyWindowNs) so active spans and inter-frame idle gaps align cleanly.
@@ -314,7 +312,7 @@ GpuBusyTelemetry GpuBusyAccumulator::onFrameCompleted(uint64_t frameGpuEndMonoNs
     if (frameGpuEndMonoNs - prevEnd > kMaxSingleIntervalNs) return lastTelemetry_;
 
     const uint64_t frameActive = unionDurationInWindow(prevEnd, frameGpuEndMonoNs);
-    updateActiveEnvelope(frameActive);
+    if (frameActive > 0) activeEnvelope_.push(frameActive);
 
     const uint64_t winStart = selectBusyWindowStart(prevEnd, frameGpuEndMonoNs);
     const uint64_t winSpan = frameGpuEndMonoNs - winStart;
@@ -323,9 +321,9 @@ GpuBusyTelemetry GpuBusyAccumulator::onFrameCompleted(uint64_t frameGpuEndMonoNs
     const uint64_t unionBusy = unionDurationInWindow(winStart, frameGpuEndMonoNs);
     lastTelemetry_.busyFraction = std::clamp(double(unionBusy) / double(winSpan), 0.0, 1.0);
     lastTelemetry_.frameActiveNs = frameActive;
-    lastTelemetry_.activeEnvelopeNs = activeEnvelopeNs_;
+    lastTelemetry_.activeEnvelopeNs = activeEnvelope_.value();
     lastTelemetry_.queueDelayNs = static_cast<uint64_t>(std::max<int64_t>(0, dampedQueueDelayNs_));
-    lastTelemetry_.valid = (frameActiveSamples_.count() >= 2 && unionBusy > 0);
+    lastTelemetry_.valid = (activeEnvelope_.count() >= 2 && unionBusy > 0);
     return lastTelemetry_;
 }
 

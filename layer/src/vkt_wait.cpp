@@ -187,7 +187,8 @@ uint64_t CalibratedClock::deviceTickToMono(uint64_t devTick) const {
     if (devTick == 0 || !valid) return 0;
     const int64_t tickDelta = static_cast<int64_t>(devTick - refDevTick);
     const double deltaDouble = double(tickDelta) * double(timestampPeriod);
-    if (deltaDouble < -kMaxCalibDeltaDoubleNs || deltaDouble > kMaxCalibDeltaDoubleNs) return 0;
+    const double deltaLimit = double(kMaxCalibDeltaNs);
+    if (deltaDouble < -deltaLimit || deltaDouble > deltaLimit) return 0;
     const int64_t mono = static_cast<int64_t>(refMonoNs) + static_cast<int64_t>(deltaDouble);
     return mono > 0 ? static_cast<uint64_t>(mono) : 0;
 }

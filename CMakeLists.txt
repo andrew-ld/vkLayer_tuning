@@ -26,7 +26,9 @@ set(VKT_CORE_SOURCES
   layer/src/vkt_device.cpp
   layer/src/vkt_instance.cpp
   layer/src/vkt_queue.cpp
-  layer/src/vkt_wait.cpp)
+  layer/src/vkt_wait.cpp
+  layer/src/vkt_jit_ctrl.cpp
+  layer/src/vkt_rate_ctrl.cpp)
 
 add_library(vkLayer_tuning SHARED
   ${VKT_CORE_SOURCES}

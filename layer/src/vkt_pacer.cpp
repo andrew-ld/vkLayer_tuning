@@ -1,8 +1,7 @@
-// vkt_pacer.cpp -- closed-loop dynamic VRR hardware frame pacer and auto JIT latency controller.
+// vkt_pacer.cpp -- VRR frame-pacer orchestrator composing PhaseGrid, PeriodController & JitCtrl.
 #include "vkt_pacer.h"
 
 #include <algorithm>
-#include <cmath>
 
 #include "vkt_constants.h"
 #include "vkt_util.h"
@@ -38,21 +37,6 @@ void fillFrametimeStats(const RollingRing<uint64_t, PacerCore::kStatWindow>& sam
 
 // ------------------------------------------------------------------- PacerCore
 
-uint64_t PacerCore::baseHeadroomNs() const {
-    return cfg_.headroomUs > 0 ? (cfg_.headroomUs * kUs) : kAutoHeadroomFloorNs;
-}
-
-uint64_t PacerCore::effectiveHeadroomNs() const {
-    if (cfg_.headroomUs > 0) return compositorHeadroomNs_;
-    // Keep GPU completion strictly ahead of the compositor's learned early commit margin so its
-    // commit thread never wakes before the client acquire fence signals.
-    const uint64_t biasFloorNs =
-        (compositorBiasNs_ > 0)
-            ? (static_cast<uint64_t>(compositorBiasNs_) + kCompositorBiasHeadroomPadNs)
-            : 0;
-    return std::max(compositorHeadroomNs_, biasFloorNs);
-}
-
 uint32_t PacerCore::effectivePipelineDepth() const {
     if (depthSamples_.count() < 8) return 1;
     uint8_t minDepth = 3;
@@ -73,44 +57,21 @@ uint64_t PacerCore::computeCeilingPeriodNs() const {
     return tMin + margin;
 }
 
-void PacerCore::initPeriodFromCeiling() {
-    const uint64_t ceilNs = computeCeilingPeriodNs();
-    if (ceilNs > 0) {
-        currentPeriodNs_ = double(ceilNs);
-        periodInitialized_ = true;
-    }
-}
-
 void PacerCore::configure(const PacerConfig& cfg) {
     cfg_ = cfg;
     observedSpinTailNs_ = cfg_.spinUs * kUs;
+    jitCtrl_.configure(cfg_.headroomUs);
     reset();
 }
 
 void PacerCore::reset() {
-    currentPeriodNs_ = 0.0;
-    fracAcc_ = 0.0;
-    periodInitialized_ = false;
+    grid_.reset();
+    periodCtrl_.reset();
+    jitCtrl_.reset();
 
-    lastGpuMetrics_ = DynamicGpuMetrics{};
-    gpuActiveEmaNs_ = 0;
-    hasGpuActiveEma_ = false;
-    recentDt_.clear();
-    cleanReleaseStreak_ = 0;
-    lateDeliveryStreak_ = 0;
-    cpuBoundStreak_ = 0;
-    gpuEdgeCleanStreak_ = 0;
-    gpuEdgeCooldown_ = 0;
-    queueDelayEmaNs_ = 0;
-    gpuTargetBusy_ = kGpuTargetBusy;
-    cpuBoundActive_ = false;
-    inBtrZone_ = false;
-    btrEnterStreak_ = 0;
-    btrExitStreak_ = 0;
-    btrExitFastRamp_ = false;
+    steadyAbsErrEmaNs_ = 0;
+    vrrActive_ = true;
 
-    anchored_ = false;
-    lastTargetNs_ = 0;
     lastScanoutNs_ = 0;
     lastScheduledId_ = 0;
     lastCompletedId_ = 0;
@@ -120,42 +81,23 @@ void PacerCore::reset() {
     std::fill(std::begin(wakeQueue_), std::end(wakeQueue_), WakeEvent{});
     depthSamples_.clear(1);
 
-    steadyAbsErrEmaNs_ = 0;
-    vrrActive_ = true;
-    biasInitialized_ = false;
-    compositorBiasNs_ = 0;
-    errHist_[0] = errHist_[1] = errHist_[2] = 0;
-    errHistCount_ = 0;
-
-    workSamples_.clear();
-    workEnvelopeNs_ = 0;
-    compositorHeadroomNs_ = baseHeadroomNs();
-    learnedHeadroomFloorNs_ = compositorHeadroomNs_;
-    headroomMissStreak_ = 0;
-    headroomCleanStreak_ = 0;
-    jitOffsetNs_ = 0;
-    jitOffsetDownStreak_ = 0;
-    jitOffsetReleasing_ = false;
-
     std::fill(std::begin(frames_), std::end(frames_), FrameRecord{});
     ftSamples_.clear();
     scanErrEmaNs_ = 0;
     hasScanErrEma_ = false;
-    gpuWorkEmaNs_ = 0;
-    hasGpuWorkEma_ = false;
     jitDelayEmaNs_ = 0;
 
     pacedFrames_ = 0;
     feedbackFrames_ = 0;
     missedTargets_ = 0;
-    reanchors_ = 0;
 
     if (cfg_.minVrrHz > 0.0 && vrrInfo_.minVrrHz <= 0.0) {
         vrrInfo_.minVrrHz = cfg_.minVrrHz;
         vrrInfo_.vrrCapable = true;
     }
     computeVrrBtrBounds(&vrrInfo_, refreshDurationNs_);
-    initPeriodFromCeiling();
+    periodCtrl_.updateBtrBounds(vrrInfo_);
+    periodCtrl_.initFromCeiling(computeCeilingPeriodNs());
 }
 
 void PacerCore::setDisplayVrrInfo(const DisplayVrrInfo& info) {
@@ -165,7 +107,8 @@ void PacerCore::setDisplayVrrInfo(const DisplayVrrInfo& info) {
         vrrInfo_.vrrCapable = true;
     }
     computeVrrBtrBounds(&vrrInfo_, refreshDurationNs_);
-    if (!periodInitialized_) initPeriodFromCeiling();
+    periodCtrl_.updateBtrBounds(vrrInfo_);
+    if (!periodCtrl_.initialized()) periodCtrl_.initFromCeiling(computeCeilingPeriodNs());
 }
 
 void PacerCore::setDisplayTiming(uint64_t refreshDurationNs, uint64_t refreshIntervalNs) {
@@ -178,14 +121,10 @@ void PacerCore::setDisplayTiming(uint64_t refreshDurationNs, uint64_t refreshInt
     else if (refreshIntervalNs > 0 && refreshDurationNs > 0)
         setVrrActive(false);
 
-    if (refreshChanged || (vrrActive_ && !periodInitialized_)) {
+    if (refreshChanged || (vrrActive_ && !periodCtrl_.initialized())) {
         computeVrrBtrBounds(&vrrInfo_, refreshDurationNs_);
-        const uint64_t ceilNs = computeCeilingPeriodNs();
-        if (ceilNs > 0 && vrrActive_ &&
-            (!periodInitialized_ || currentPeriodNs_ < double(ceilNs))) {
-            currentPeriodNs_ = double(ceilNs);
-            periodInitialized_ = true;
-        }
+        periodCtrl_.updateBtrBounds(vrrInfo_);
+        if (vrrActive_) periodCtrl_.clampToCeiling(computeCeilingPeriodNs());
     }
 }
 
@@ -193,17 +132,6 @@ void PacerCore::setVrrActive(bool enabled) {
     if (enabled == vrrActive_) return;
     reset();
     vrrActive_ = enabled;
-}
-
-uint64_t PacerCore::advanceGridStep() {
-    const uint64_t base = static_cast<uint64_t>(currentPeriodNs_);
-    uint64_t delta = base;
-    fracAcc_ += currentPeriodNs_ - double(base);
-    if (fracAcc_ >= 1.0) {
-        delta += 1;
-        fracAcc_ -= 1.0;
-    }
-    return delta;
 }
 
 void PacerCore::popValidWakeEvent(uint64_t nowNs, uint64_t driverId, uint64_t* outWakeNs,
@@ -227,60 +155,6 @@ void PacerCore::popValidWakeEvent(uint64_t nowNs, uint64_t driverId, uint64_t* o
     }
 }
 
-void PacerCore::scheduleTargetSlot(uint64_t nowNs, uint64_t curPeriod, ScheduleDecision* out,
-                                   bool* outReanchoredLate) {
-    pacedFrames_++;
-
-    // Frame 1 (before any hardware IMAGE_FIRST_PIXEL_OUT feedback arrives) presents untimed so
-    // the compositor immediately yields refreshDuration (T_min) and an authentic scanout anchor.
-    if (!anchored_) {
-        if (lastScanoutNs_ == 0) return;
-        const uint64_t inFlight = (lastScheduledId_ > lastCompletedId_)
-                                      ? std::min<uint64_t>(lastScheduledId_ - lastCompletedId_, 3)
-                                      : 0;
-        uint64_t candidate = lastScanoutNs_;
-        for (uint64_t i = 0; i <= inFlight; ++i)
-            candidate += advanceGridStep();
-        while (candidate < nowNs + kMinPresentLeadNs && candidate - lastScanoutNs_ < 4 * curPeriod)
-            candidate += advanceGridStep();
-        if (candidate >= nowNs + kMinPresentLeadNs && candidate - nowNs <= 4 * curPeriod) {
-            anchored_ = true;
-            lastTargetNs_ = candidate;
-            out->useTargetTime = true;
-            out->logicalTargetNs = candidate;
-        } else {
-            *outReanchoredLate = true;
-        }
-    } else {
-        uint64_t candidate = lastTargetNs_ + advanceGridStep();
-        // If the app stalled so our scheduled slot already passed, let this late frame flip
-        // immediately (useTargetTime = false) and re-anchor cleanly on its hardware scanout.
-        if (nowNs + kMinPresentLeadNs > candidate) {
-            anchored_ = false;
-            fracAcc_ = 0.0;
-            reanchors_++;
-            *outReanchoredLate = true;
-            out->useTargetTime = false;
-        } else {
-            if (candidate > nowNs + 4 * curPeriod) {
-                candidate = nowNs + curPeriod;
-                fracAcc_ = 0.0;
-                reanchors_++;
-            }
-            lastTargetNs_ = candidate;
-            out->useTargetTime = true;
-            out->logicalTargetNs = candidate;
-        }
-    }
-
-    if (out->useTargetTime) {
-        // VRR: add closed-loop compositorBiasNs_ to compensate compositor early commit offset.
-        const int64_t targetSigned = static_cast<int64_t>(out->logicalTargetNs) + compositorBiasNs_;
-        out->targetTimeNs = targetSigned > 0 ? static_cast<uint64_t>(targetSigned) : 1;
-        out->biasUsedNs = compositorBiasNs_;
-    }
-}
-
 ScheduleDecision PacerCore::schedulePresent(uint64_t nowNs, uint64_t driverId, uint64_t appId,
                                             VkPresentStageFlagsEXT appStages,
                                             uint64_t appTargetTime) {
@@ -292,8 +166,25 @@ ScheduleDecision PacerCore::schedulePresent(uint64_t nowNs, uint64_t driverId, u
     popValidWakeEvent(nowNs, driverId, &wakeRef, &wakeSlept);
 
     bool reanchoredLate = false;
-    const uint64_t curPeriod = periodFloorNs();
-    if (curPeriod > 0) scheduleTargetSlot(nowNs, curPeriod, &out, &reanchoredLate);
+    const double curPeriodDouble = periodCtrl_.currentPeriodNs();
+    const uint64_t curPeriod = periodCtrl_.periodFloorNs();
+    if (curPeriod > 0) {
+        pacedFrames_++;
+        const uint64_t inFlight = (lastScheduledId_ > lastCompletedId_)
+                                      ? std::min<uint64_t>(lastScheduledId_ - lastCompletedId_, 3)
+                                      : 0;
+        const PhaseGrid::Slot slot =
+            grid_.schedule(nowNs, lastScanoutNs_, inFlight, curPeriodDouble, kMinPresentLeadNs);
+        reanchoredLate = slot.slippedLate;
+        if (slot.valid) {
+            out.useTargetTime = true;
+            out.logicalTargetNs = slot.target;
+            const int64_t bias = jitCtrl_.compositorBiasNs();
+            const int64_t targetSigned = static_cast<int64_t>(out.logicalTargetNs) + bias;
+            out.targetTimeNs = targetSigned > 0 ? static_cast<uint64_t>(targetSigned) : 1;
+            out.biasUsedNs = bias;
+        }
+    }
 
     FrameRecord& rec = frames_[driverId % kFrameRingSize];
     rec = FrameRecord{};
@@ -324,453 +215,6 @@ const FrameRecord* PacerCore::findFrame(uint64_t driverId) const {
     return rec.driverPresentId == driverId ? &rec : nullptr;
 }
 
-PacerCore::DeliveryState PacerCore::assessDeliveryAndCpuBound(const FrameRecord& rec, uint64_t dtNs,
-                                                              int64_t scanErrNs,
-                                                              uint64_t gpuDoneMonoNs,
-                                                              bool frameMissed,
-                                                              const DynamicGpuMetrics& gpu) {
-    const double cur = currentPeriodNs_;
-    // Reject loading-screen / shader-compile hitches from recentDt_ and CPU-bound detection
-    // so a single streaming pause never drags targetFps into BTR/LFC when gameplay is light.
-    const uint64_t maxValidDtNs = std::min<uint64_t>(
-        kMaxValidDtCapNs, std::max<uint64_t>(static_cast<uint64_t>(cur * 2.5), kMinValidDtCapNs));
-    const bool isHitchDt = (dtNs > maxValidDtNs);
-    if (dtNs > 0 && !isHitchDt) recentDt_.push(dtNs);
-
-    DeliveryState dlv{};
-    dlv.anyMiss = frameMissed || rec.reanchoredLate;
-    dlv.scanLate = (rec.useTargetTime && scanErrNs > int64_t(300 * kUs));
-    dlv.gpuLateForTarget = (rec.useTargetTime && rec.logicalTargetNs > 0 && gpuDoneMonoNs > 0 &&
-                            gpuDoneMonoNs + 500 * kUs > rec.logicalTargetNs);
-
-    if (dlv.scanLate || dlv.gpuLateForTarget || dlv.anyMiss)
-        lateDeliveryStreak_ = std::min<uint32_t>(lateDeliveryStreak_ + 1, 4);
-    else
-        lateDeliveryStreak_ = 0;
-
-    const uint64_t effHeadroom = effectiveHeadroomNs();
-    const uint64_t cpuBuildNs =
-        (rec.wakeNs > 0 && rec.submitNs > rec.wakeNs) ? (rec.submitNs - rec.wakeNs) : 0;
-    const bool cpuBuildOverBudget =
-        (effectivePipelineDepth() == 1 && !isHitchDt && cpuBuildNs > 0 &&
-         cpuBuildNs <= maxValidDtNs && double(cpuBuildNs + 1000 * kUs) > cur);
-    const bool dtOverBudgetLowGpu =
-        (!isHitchDt && dtNs > 0 && double(dtNs) > cur * 1.08 && gpu.busyFraction < kCpuBoundGpuMax);
-
-    dlv.cpuSubmitLate = (!isHitchDt && rec.reanchoredLate) || cpuBuildOverBudget ||
-                        dtOverBudgetLowGpu ||
-                        (!isHitchDt && rec.useTargetTime && rec.logicalTargetNs > 0 &&
-                         rec.submitNs + effHeadroom > rec.logicalTargetNs) ||
-                        (!isHitchDt && frameMissed && gpu.busyFraction < kCpuBoundGpuMax);
-    const bool jitHasBigHeadroom = (rec.jitSleptNs >= kJitBigHeadroomNs && !dlv.anyMiss);
-    const bool cpuHasHeadroom =
-        jitHasBigHeadroom ||
-        (!dlv.cpuSubmitLate && !dlv.scanLate && !dlv.gpuLateForTarget &&
-         (rec.jitSleptNs > 0 || (rec.useTargetTime && rec.logicalTargetNs > 0 &&
-                                 rec.submitNs + effHeadroom + 1000 * kUs < rec.logicalTargetNs)));
-
-    if (dlv.cpuSubmitLate && gpu.busyFraction < kCpuBoundGpuMax) {
-        cpuBoundStreak_ = std::min<uint32_t>(cpuBoundStreak_ + 1, 4);
-        if (cpuBoundStreak_ >= 3) cpuBoundActive_ = true;
-    } else if (cpuHasHeadroom) {
-        cpuBoundStreak_ = 0;
-        cpuBoundActive_ = false;
-    } else if (cpuBoundStreak_ > 0 && !dlv.anyMiss && !dlv.scanLate) {
-        cpuBoundStreak_--;
-    }
-    return dlv;
-}
-
-PacerCore::DemandTarget PacerCore::computeDesiredPeriod(const DeliveryState& dlv, int64_t scanErrNs,
-                                                        const DynamicGpuMetrics& gpu,
-                                                        double ceilNs) {
-    const double cur = currentPeriodNs_;
-    DemandTarget out{cur, cur, false};
-
-    const double u = std::clamp(gpu.busyFraction, 0.0, 1.0);
-    const uint64_t qDelay = gpu.queueDelayNs;
-    queueDelayEmaNs_ = emaUpdate(queueDelayEmaNs_, qDelay, 3);
-    if (gpuEdgeCooldown_ > 0) gpuEdgeCooldown_--;
-
-    const double deadHigh = std::min(kGpuDeadbandHigh, gpuTargetBusy_ + 0.005);
-    const double deadLow = std::max(0.86, gpuTargetBusy_ - kGpuDeadbandLowDelta);
-    const double attackAim = std::max(0.875, gpuTargetBusy_ - 0.005);
-    const double releaseAim = std::max(0.87, gpuTargetBusy_ - kGpuReleaseAimDelta);
-    const double gpuEnvTarget =
-        (gpu.activeEnvelopeNs > 0) ? (double(gpu.activeEnvelopeNs) / gpuTargetBusy_) : 0.0;
-
-    // Two-tier qDelay saturation knee: hold upward release on moderate queueing at u >= 88%,
-    // attack smoothly on immediate high-u queueing or sustained ring buildup at u >= 89%.
-    const bool queueHold =
-        (u >= 0.88 && (qDelay > kQueueDelayHoldNs || queueDelayEmaNs_ > kQueueDelayHoldNs));
-    const bool queueSaturated = (u >= 0.945 && qDelay > kQueueDelayAttackNs) ||
-                                (u >= 0.89 && queueDelayEmaNs_ > kQueueDelayEmaAttackNs);
-    const bool gpuEdgeMiss = (dlv.anyMiss && u >= 0.88 && gpuEnvTarget <= cur * 1.01);
-    const bool sustainedQueueKnee =
-        (u >= 0.88 && u < gpuTargetBusy_ && queueDelayEmaNs_ > kQueueDelayEmaAttackNs);
-    const bool gpuOverloaded = (u > deadHigh) || queueSaturated || gpuEdgeMiss ||
-                               (dlv.anyMiss && u >= 0.90) || (gpuEnvTarget > cur * 1.015);
-    const bool serialDeliveryLimited = (effectivePipelineDepth() == 1 && lateDeliveryStreak_ >= 3);
-    const bool gpuUnderloaded = (u < deadLow) && !queueSaturated && !queueHold;
-
-    if (gpuEdgeMiss || sustainedQueueKnee) {
-        gpuEdgeCleanStreak_ = 0;
-        if (u < gpuTargetBusy_ && gpuEdgeCooldown_ == 0) {
-            const double targetStep = std::max(kGpuTargetFloor, gpuTargetBusy_ - 0.015);
-            const double cliffAim =
-                std::max(kGpuTargetFloor, gpuEdgeMiss ? (u + 0.01) : (u - 0.005));
-            gpuTargetBusy_ = std::min(targetStep, cliffAim);
-            gpuEdgeCooldown_ = kGpuEdgeCooldownFrames;
-        }
-    } else if (!dlv.anyMiss && !dlv.scanLate && !queueSaturated && !queueHold) {
-        gpuEdgeCleanStreak_++;
-        if (gpuEdgeCleanStreak_ >= kGpuEdgeRecoveryFrames && gpuTargetBusy_ < kGpuTargetBusy) {
-            gpuTargetBusy_ = std::min(kGpuTargetBusy, gpuTargetBusy_ + 0.005);
-            gpuEdgeCleanStreak_ = 0;
-        }
-    }
-
-    if (gpuOverloaded) {
-        cleanReleaseStreak_ = 0;
-        const double ratioTarget = cur * std::max(1.0, u / attackAim);
-        const uint64_t qRef = std::max(qDelay, queueDelayEmaNs_);
-        const double qNudge =
-            queueSaturated ? std::clamp(double(qRef) * 0.15, 100.0 * kUs, 350.0 * kUs) : 0.0;
-        out.desiredNs = std::max({cur, ratioTarget + qNudge, gpuEnvTarget});
-        if (gpuEdgeMiss && out.desiredNs <= cur + 50.0 * kUs) {
-            const double missBump =
-                (scanErrNs > 0) ? std::clamp(double(scanErrNs) * 0.25, 150.0 * kUs, 500.0 * kUs)
-                                : (250.0 * kUs);
-            out.desiredNs = cur + missBump;
-        }
-        if (serialDeliveryLimited) {
-            const uint64_t p85 = recentDt_.percentile(85);
-            if (p85 > 0) out.desiredNs = std::max(out.desiredNs, double(p85 + 150 * kUs));
-        }
-        out.unconstrainedNs = out.desiredNs;
-        out.fastAttack = (out.desiredNs > cur * 1.15);
-    } else if (cpuBoundActive_) {
-        cleanReleaseStreak_ = 0;
-        if (dlv.cpuSubmitLate || dlv.anyMiss || dlv.scanLate) {
-            const uint64_t p85 = recentDt_.percentile(85);
-            const double cpuTarget = (p85 > 0) ? double(p85 + 200 * kUs) : cur;
-            out.desiredNs = std::max(cur, cpuTarget);
-            out.fastAttack = (out.desiredNs > cur * 1.15);
-        }
-        out.unconstrainedNs = out.desiredNs;
-    } else if (serialDeliveryLimited) {
-        cleanReleaseStreak_ = 0;
-        const uint64_t p85 = recentDt_.percentile(85);
-        if (p85 > 0) out.desiredNs = std::max(cur, double(p85 + 150 * kUs));
-        out.unconstrainedNs = out.desiredNs;
-    } else if (gpuUnderloaded) {
-        const double ratioTarget = cur * std::max(0.15, u / releaseAim);
-        const double releaseCand = std::max({ceilNs, gpuEnvTarget, ratioTarget});
-        if (!dlv.anyMiss && !dlv.gpuLateForTarget) out.unconstrainedNs = releaseCand;
-        if (dlv.anyMiss || dlv.scanLate || dlv.gpuLateForTarget) {
-            cleanReleaseStreak_ = 0;
-        } else {
-            cleanReleaseStreak_++;
-            if ((cleanReleaseStreak_ >= kMinCleanReleaseFrames || btrExitFastRamp_) &&
-                releaseCand < cur) {
-                out.desiredNs = releaseCand;
-            }
-        }
-    } else {
-        // Freeze deadband or qDelay hold-off: hold rock-steady for flat frametimes.
-        if (!(u < deadLow && queueHold && queueDelayEmaNs_ <= kQueueDelayHoldNs))
-            cleanReleaseStreak_ = 0;
-    }
-
-    out.desiredNs = std::clamp(out.desiredNs, ceilNs, double(kMaxTargetPeriodNs));
-    out.unconstrainedNs = std::clamp(out.unconstrainedNs, ceilNs, double(kMaxTargetPeriodNs));
-    return out;
-}
-
-void PacerCore::applyBtrHysteresis(const FrameRecord& rec, const DynamicGpuMetrics& gpu,
-                                   DemandTarget* target) {
-    if (!vrrInfo_.btrEnabled || vrrInfo_.btrEnterNs <= kBtrAboveGuardNs ||
-        vrrInfo_.btrExitNs <= kBtrExitGuardNs)
-        return;
-
-    const double safeAboveBtr = double(vrrInfo_.btrEnterNs - kBtrAboveGuardNs);
-    const double steadyInBtr = double(vrrInfo_.btrEnterNs + kBtrInsidePadNs);
-    const double safeExitBtr = double(vrrInfo_.btrExitNs - kBtrExitGuardNs);
-
-    if (!inBtrZone_) {
-        // While ramping down out of BTR, evaluate re-entry against unconstrainedNs so
-        // a single held frame during the climb-out does not snap right back into LFC.
-        const double btrEnterRef = btrExitFastRamp_ ? target->unconstrainedNs : target->desiredNs;
-        if (btrEnterRef > double(vrrInfo_.btrEnterNs)) {
-            btrEnterStreak_++;
-            if (btrEnterStreak_ >= kBtrEnterConfirmFrames || btrEnterRef >= steadyInBtr) {
-                inBtrZone_ = true;
-                btrExitStreak_ = 0;
-                btrExitFastRamp_ = false;
-                target->desiredNs = std::max(target->desiredNs, steadyInBtr);
-                target->fastAttack = true;
-            } else {
-                target->desiredNs = safeAboveBtr;
-            }
-        } else if (!btrExitFastRamp_ && target->desiredNs > safeAboveBtr) {
-            // Hold just above the kernel's single-frame BTR trigger edge.
-            btrEnterStreak_ = 0;
-            target->desiredNs = safeAboveBtr;
-        } else {
-            btrEnterStreak_ = 0;
-        }
-        return;
-    }
-
-    if (target->unconstrainedNs >= safeExitBtr) {
-        btrExitStreak_ = 0;
-        target->desiredNs = std::max(target->desiredNs, steadyInBtr);
-        return;
-    }
-
-    btrExitStreak_++;
-    const bool bigPostLoadHeadroom =
-        (target->unconstrainedNs + double(kBtrFastExitHeadroomNs) < safeExitBtr) &&
-        (rec.jitSleptNs >= kBtrFastExitJitNs ||
-         (gpu.valid && gpu.busyFraction < kBtrFastExitMaxBusy));
-    const uint32_t exitTarget =
-        bigPostLoadHeadroom ? kBtrFastExitConfirmFrames : kBtrExitConfirmFrames;
-    if (btrExitStreak_ >= exitTarget) {
-        inBtrZone_ = false;
-        btrEnterStreak_ = 0;
-        btrExitFastRamp_ = true;
-        cleanReleaseStreak_ = kMinCleanReleaseFrames;
-        target->desiredNs = std::min(target->desiredNs, target->unconstrainedNs);
-    } else {
-        target->desiredNs = std::max(target->desiredNs, steadyInBtr);
-    }
-}
-
-void PacerCore::applyPeriodSlew(uint64_t dtNs, const DemandTarget& target, double ceilNs) {
-    const double cur = currentPeriodNs_;
-    const double desired = std::clamp(target.desiredNs, ceilNs, double(kMaxTargetPeriodNs));
-    const uint64_t stepRefNs = (dtNs > 0 && dtNs < 100 * kMs) ? dtNs : uint64_t(cur);
-    const double stepSec = std::clamp(double(stepRefNs) * 1e-9, 0.002, 0.050);
-
-    if (desired > cur) {
-        btrExitFastRamp_ = false;
-        const double slew = target.fastAttack ? kFastAttackSlewNsPerSec : kAttackSlewNsPerSec;
-        currentPeriodNs_ = std::min(desired, cur + slew * stepSec);
-    } else if (desired < cur) {
-        // Tapered release slew: gentle 0.6 ms/s near equilibrium (zero OLED flicker),
-        // smoothly accelerating up to 2.5 ms/s when recovering from large load drops.
-        const double gapNs = cur - desired;
-        double slew = std::clamp(gapNs * 0.8, kReleaseSlewNsPerSec, kMaxReleaseSlewNsPerSec);
-        if (btrExitFastRamp_ && vrrInfo_.btrEnabled && vrrInfo_.btrExitNs > kBtrExitGuardNs) {
-            const double safeExitBtr = double(vrrInfo_.btrExitNs - kBtrExitGuardNs);
-            if (cur > safeExitBtr)
-                slew = kFastAttackSlewNsPerSec;
-            else
-                btrExitFastRamp_ = false;
-        }
-        currentPeriodNs_ = std::max(desired, cur - slew * stepSec);
-    }
-    currentPeriodNs_ = std::clamp(currentPeriodNs_, ceilNs, double(kMaxTargetPeriodNs));
-}
-
-void PacerCore::updateDynamicTarget(const FrameRecord& rec, uint64_t dtNs, int64_t scanErrNs,
-                                    uint64_t gpuDoneMonoNs, bool frameMissed,
-                                    const DynamicGpuMetrics& gpu) {
-    if (!vrrActive_ || !periodInitialized_ || currentPeriodNs_ <= 0.0 || !gpu.valid) return;
-
-    if (gpu.frameActiveNs > 0)
-        emaInitOrUpdate(gpuActiveEmaNs_, hasGpuActiveEma_, gpu.frameActiveNs, 4);
-    lastGpuMetrics_ = gpu;
-
-    const double ceilNs = double(computeCeilingPeriodNs());
-    if (ceilNs <= 0.0 || feedbackFrames_ <= kStartupWarmupFrames) return;
-
-    const DeliveryState dlv =
-        assessDeliveryAndCpuBound(rec, dtNs, scanErrNs, gpuDoneMonoNs, frameMissed, gpu);
-    DemandTarget target = computeDesiredPeriod(dlv, scanErrNs, gpu, ceilNs);
-    applyBtrHysteresis(rec, gpu, &target);
-    applyPeriodSlew(dtNs, target, ceilNs);
-}
-
-void PacerCore::updateCompositorBias(const FrameRecord& rec, uint64_t scanoutNs,
-                                     uint64_t scanoutDtNs, uint64_t gpuDoneMonoNs) {
-    if (!vrrActive_ || !rec.useTargetTime) return;
-    const uint64_t framePeriod = rec.targetPeriodNs > 0 ? rec.targetPeriodNs : periodFloorNs();
-    // Never train bias when target is at or faster than physical panel max refresh (T_min).
-    if (refreshDurationNs_ > 0 && framePeriod <= refreshDurationNs_) return;
-
-    // Never train bias on frames where client submitted or GPU finished too late for the
-    // compositor.
-    if (rec.submitNs + 1000 * kUs > rec.logicalTargetNs) return;
-    if (gpuDoneMonoNs > 0 && gpuDoneMonoNs + 2000 * kUs > rec.logicalTargetNs) return;
-
-    const int64_t errNs =
-        static_cast<int64_t>(scanoutNs) - static_cast<int64_t>(rec.logicalTargetNs);
-
-    // Do not tear down compositorBias on late frames where GPU finished inside our headroom window.
-    if (errNs > int64_t(300 * kUs) && gpuDoneMonoNs > 0 &&
-        gpuDoneMonoNs + effectiveHeadroomNs() > rec.logicalTargetNs)
-        return;
-
-    // Reject large late outliers (e.g. compositor cursor EBUSY 1-vblank stall or OS preemption).
-    if (errNs > kBiasOutlierNs) return;
-
-    if (!biasInitialized_) {
-        if (errNs < -kBiasOutlierNs) {
-            // Early startup frame had a large negative error (e.g. initial window-map phase skew):
-            // seed the compositor baseline offset immediately instead of creeping up at 12%/frame.
-            compositorBiasNs_ = kCompositorVrrJumpBiasNs;
-            biasInitialized_ = true;
-            return;
-        }
-        // Near-max-Hz snap detection (e.g. VRR ceiling): jump straight to the 1.5 ms base offset
-        // so fine convergence finishes in 2-3 frames.
-        const bool snappedToMaxHz = (refreshDurationNs_ > 0 && scanoutDtNs > 0 && errNs < 0 &&
-                                     scanoutDtNs <= refreshDurationNs_ + 150 * kUs);
-        int64_t nextBias = rec.biasUsedNs - errNs;
-        if (snappedToMaxHz && nextBias < kCompositorVrrJumpBiasNs)
-            nextBias = kCompositorVrrJumpBiasNs;
-        compositorBiasNs_ = std::clamp<int64_t>(nextBias, 0, kMaxCompositorBiasNs);
-        biasInitialized_ = true;
-        errHist_[0] = errHist_[1] = errHist_[2] = 0;
-        errHistCount_ = 0;
-        return;
-    }
-
-    if (errNs < -kBiasOutlierNs) return;
-    // Ignore T_min-clamped catch-up flips after a miss when target is well below max Hz.
-    if (refreshDurationNs_ > 0 && scanoutDtNs > 0 &&
-        scanoutDtNs <= refreshDurationNs_ + 150 * kUs &&
-        framePeriod > refreshDurationNs_ + 500 * kUs)
-        return;
-
-    // Median-of-3 rejects single-frame commit thread jitter and cursor blips.
-    errHist_[errHistCount_ % 3] = errNs;
-    errHistCount_++;
-    const int64_t filteredErr =
-        (errHistCount_ >= 3) ? median3(errHist_[0], errHist_[1], errHist_[2]) : errNs;
-
-    // Damped integral controller (12% step per frame, stable and drift-free).
-    const int64_t step = (filteredErr * kBiasIntegralGainPct) / 100;
-    compositorBiasNs_ = std::clamp<int64_t>(compositorBiasNs_ - step, 0, kMaxCompositorBiasNs);
-}
-
-void PacerCore::updateWorkEnvelope(uint64_t workNs) {
-    if (workNs == 0 || workNs > kMaxWakeAgeNs) return;
-
-    emaInitOrUpdate(gpuWorkEmaNs_, hasGpuWorkEma_, workNs, 4);
-    workSamples_.push(workNs);
-
-    // Auto JIT work envelope: P95 + jitter pad.
-    const uint64_t targetEnv = workSamples_.percentile(95) + kWorkEnvelopePadNs;
-
-    // Fast-attack on load spikes (immediate), slow-decay when load drops.
-    if (workEnvelopeNs_ == 0 || workNs + kWorkEnvelopePadNs > workEnvelopeNs_)
-        workEnvelopeNs_ = std::max(workEnvelopeNs_, workNs + kWorkEnvelopePadNs);
-    else if (targetEnv > workEnvelopeNs_)
-        workEnvelopeNs_ = targetEnv;
-    else
-        workEnvelopeNs_ = decayToward(workEnvelopeNs_, targetEnv, 4);
-}
-
-void PacerCore::updateHeadroom(const FrameRecord& rec, uint64_t scanoutNs, uint64_t gpuDoneMonoNs) {
-    if (cfg_.headroomUs > 0) {
-        compositorHeadroomNs_ = cfg_.headroomUs * kUs;
-        learnedHeadroomFloorNs_ = compositorHeadroomNs_;
-        return;
-    }
-    const uint64_t floorNs = baseHeadroomNs();
-    if (!vrrActive_ || !rec.useTargetTime || gpuDoneMonoNs == 0) {
-        if (compositorHeadroomNs_ < floorNs) compositorHeadroomNs_ = floorNs;
-        return;
-    }
-
-    const int64_t errNs =
-        static_cast<int64_t>(scanoutNs) - static_cast<int64_t>(rec.logicalTargetNs);
-    const uint64_t framePeriod = rec.targetPeriodNs > 0 ? rec.targetPeriodNs : periodFloorNs();
-
-    // Train headroom when GPU finished near the compositor wakeup deadline and missed the target.
-    const uint64_t effHeadroom = effectiveHeadroomNs();
-    const bool nearWakeupWindow = gpuDoneMonoNs < rec.logicalTargetNs &&
-                                  (rec.logicalTargetNs - gpuDoneMonoNs) <= effHeadroom + 400 * kUs;
-    const bool jitCausedMiss = rec.jitSleptNs > 0 && errNs > int64_t(600 * kUs) &&
-                               errNs < int64_t(2 * framePeriod) &&
-                               gpuDoneMonoNs + effHeadroom + 500 * kUs >= rec.logicalTargetNs;
-    const bool edgeMiss =
-        errNs > int64_t(600 * kUs) && errNs < int64_t(4000 * kUs) && nearWakeupWindow;
-    if (feedbackFrames_ >= 10 && biasInitialized_ && (edgeMiss || jitCausedMiss)) {
-        const uint64_t bump =
-            std::clamp<uint64_t>(static_cast<uint64_t>(errNs), 600 * kUs, 1200 * kUs);
-        compositorHeadroomNs_ =
-            std::min<uint64_t>(kMaxAutoHeadroomNs, compositorHeadroomNs_ + bump);
-        headroomMissStreak_++;
-        headroomCleanStreak_ = 0;
-        if (headroomMissStreak_ >= 2) {
-            learnedHeadroomFloorNs_ =
-                std::min<uint64_t>(kMaxLearnedHeadroomFloorNs,
-                                   std::max(learnedHeadroomFloorNs_, compositorHeadroomNs_));
-        }
-    } else if (errNs <= int64_t(300 * kUs)) {
-        headroomMissStreak_ = 0;
-        headroomCleanStreak_++;
-        compositorHeadroomNs_ = decayToward(compositorHeadroomNs_, learnedHeadroomFloorNs_, 6);
-        if (headroomCleanStreak_ >= 240)
-            learnedHeadroomFloorNs_ = decayToward(learnedHeadroomFloorNs_, floorNs, 7);
-    }
-}
-
-void PacerCore::updateJitOffset(uint64_t dtNs, bool frameMissed) {
-    if (workSamples_.count() < 4 || workEnvelopeNs_ == 0) return;
-    const uint64_t curPeriod = periodFloorNs();
-    const uint64_t windowNs = uint64_t(effectivePipelineDepth()) * curPeriod;
-    const uint64_t rawNeededNs = workEnvelopeNs_ + effectiveHeadroomNs();
-    // Clamp to one pipeline window so loading/shader hitches never stall JIT recovery.
-    const uint64_t cappedNeededNs = (windowNs > 0) ? std::min(rawNeededNs, windowNs) : rawNeededNs;
-    if (windowNs > 0 && jitOffsetNs_ > windowNs) jitOffsetNs_ = windowNs;
-
-    if (jitOffsetNs_ == 0 || cappedNeededNs >= jitOffsetNs_) {
-        // Track upward increases immediately to preserve scanout margin.
-        jitOffsetNs_ = cappedNeededNs;
-        jitOffsetDownStreak_ = 0;
-        jitOffsetReleasing_ = false;
-        return;
-    }
-    if (frameMissed) {
-        jitOffsetDownStreak_ = 0;
-        jitOffsetReleasing_ = false;
-        return;
-    }
-
-    const uint64_t pctBand = (curPeriod * kJitOffsetDeadbandPct) / 100;
-    const uint64_t downBand =
-        std::clamp<uint64_t>(pctBand, kJitOffsetDeadbandMinNs, kJitOffsetDeadbandMaxNs);
-    const uint64_t dropNs = jitOffsetNs_ - cappedNeededNs;
-
-    if (!jitOffsetReleasing_) {
-        if (dropNs < downBand) {
-            jitOffsetDownStreak_ = 0;
-            return;
-        }
-        jitOffsetDownStreak_++;
-        if (jitOffsetDownStreak_ < kJitOffsetDownConfirmFrames) return;
-        jitOffsetReleasing_ = true;
-    }
-
-    const uint64_t stepRefNs = (dtNs > 0 && dtNs < 100 * kMs) ? dtNs : curPeriod;
-    const double stepSec = std::clamp(double(stepRefNs) * 1e-9, 0.002, 0.050);
-    // Tapered downward slew: gentle near equilibrium, faster after large post-load drops.
-    const double slew = std::clamp(double(dropNs) * 0.75, kJitOffsetReleaseSlewNsPerSec,
-                                   kJitOffsetMaxReleaseSlewNsPerSec);
-    const uint64_t maxStep = std::max<uint64_t>(1, static_cast<uint64_t>(slew * stepSec));
-    if (dropNs <= maxStep) {
-        jitOffsetNs_ = cappedNeededNs;
-        jitOffsetDownStreak_ = 0;
-        jitOffsetReleasing_ = false;
-    } else {
-        jitOffsetNs_ -= maxStep;
-    }
-}
-
 void PacerCore::recordScanoutInterval(uint64_t dtNs, int64_t scanErrNs) {
     if (dtNs > 0 && dtNs < kMaxFrametimeSampleNs) ftSamples_.push(dtNs);
     emaInitOrUpdate(scanErrEmaNs_, hasScanErrEma_, scanErrNs, 4);
@@ -792,31 +236,11 @@ bool PacerCore::evaluateScanoutMiss(uint64_t driverId, const FrameRecord& rec, u
     if (scanErrNs <= static_cast<int64_t>(missThresh)) return false;
 
     missedTargets_++;
-    // If actual scanout slipped by more than half a frame period (e.g. GPU spike under
-    // pipelined depth>=2), drop the stale grid phase so the next present re-anchors cleanly.
-    if (anchored_ && driverId == lastCompletedId_ &&
+    if (grid_.anchored() && driverId == lastCompletedId_ &&
         scanErrNs > static_cast<int64_t>(framePeriod / 2)) {
-        anchored_ = false;
-        fracAcc_ = 0.0;
-        reanchors_++;
+        grid_.dropAnchorOnSlip();
     }
     return true;
-}
-
-void PacerCore::recordDeQueuedWork(const FrameRecord& rec, uint64_t scanoutNs,
-                                   uint64_t gpuDoneMonoNs, const DynamicGpuMetrics* gpuMetrics) {
-    // Measure pipeline work from frame wake to hardware GPU completion (QUEUE_OPERATIONS_END).
-    // Cap by (cpuBuild + gpuActive) so pipelined depth>=2 frames waiting behind frame N-1 on
-    // the GPU do not inflate workEnvelopeNs_ and lock out Auto JIT latency trimming.
-    if (rec.wakeNs == 0 || gpuDoneMonoNs <= rec.wakeNs || gpuDoneMonoNs > scanoutNs + 2 * kMs)
-        return;
-    uint64_t workDur = gpuDoneMonoNs - rec.wakeNs;
-    if (gpuMetrics && gpuMetrics->valid && gpuMetrics->frameActiveNs > 0 &&
-        rec.submitNs > rec.wakeNs) {
-        const uint64_t deQueuedWork = (rec.submitNs - rec.wakeNs) + gpuMetrics->frameActiveNs;
-        if (deQueuedWork < workDur) workDur = deQueuedWork;
-    }
-    updateWorkEnvelope(workDur);
 }
 
 void PacerCore::onPresentationFeedback(uint64_t driverId, uint64_t scanoutNs,
@@ -842,79 +266,84 @@ void PacerCore::onPresentationFeedback(uint64_t driverId, uint64_t scanoutNs,
     int64_t scanErrNs = 0;
     const bool frameMissed = evaluateScanoutMiss(driverId, rec, scanoutNs, &scanErrNs);
     recordScanoutInterval(dtNs, scanErrNs);
-    recordDeQueuedWork(rec, scanoutNs, gpuDoneMonoNs, gpuMetrics);
 
-    updateCompositorBias(rec, scanoutNs, dtNs, gpuDoneMonoNs);
-    updateHeadroom(rec, scanoutNs, gpuDoneMonoNs);
     const DynamicGpuMetrics gpu = gpuMetrics ? *gpuMetrics : DynamicGpuMetrics{};
-    updateDynamicTarget(rec, dtNs, scanErrNs, gpuDoneMonoNs, frameMissed, gpu);
-    updateJitOffset(dtNs, frameMissed);
+    const uint32_t depth = effectivePipelineDepth();
+    const uint64_t framePeriod = rec.targetPeriodNs > 0 ? rec.targetPeriodNs : periodFloorNs();
+
+    JitFeedback jfb{};
+    jfb.wakeNs = rec.wakeNs;
+    jfb.submitNs = rec.submitNs;
+    jfb.logicalTargetNs = rec.logicalTargetNs;
+    jfb.scanoutNs = scanoutNs;
+    jfb.scanoutDtNs = dtNs;
+    jfb.gpuDoneMonoNs = gpuDoneMonoNs;
+    jfb.gpuFrameActiveNs = gpu.frameActiveNs;
+    jfb.gpuValid = gpu.valid;
+    jfb.jitSleptNs = rec.jitSleptNs;
+    jfb.framePeriodNs = framePeriod;
+    jfb.refreshDurationNs = refreshDurationNs_;
+    jfb.biasUsedNs = rec.biasUsedNs;
+    jfb.feedbackFrames = feedbackFrames_;
+    jfb.useTargetTime = rec.useTargetTime;
+    jitCtrl_.onPrePeriodFeedback(jfb);
+
+    const double ceilNs = double(computeCeilingPeriodNs());
+    if (feedbackFrames_ > kStartupWarmupFrames) {
+        RateFeedback rfb{};
+        rfb.wakeNs = rec.wakeNs;
+        rfb.submitNs = rec.submitNs;
+        rfb.logicalTargetNs = rec.logicalTargetNs;
+        rfb.jitSleptNs = rec.jitSleptNs;
+        rfb.dtNs = dtNs;
+        rfb.scanErrNs = scanErrNs;
+        rfb.gpuDoneMonoNs = gpuDoneMonoNs;
+        rfb.effectiveHeadroomNs = jitCtrl_.effectiveHeadroomNs();
+        rfb.pipelineDepth = depth;
+        rfb.useTargetTime = rec.useTargetTime;
+        rfb.reanchoredLate = rec.reanchoredLate;
+        rfb.frameMissed = frameMissed;
+        rfb.gpuBusyFraction = gpu.busyFraction;
+        rfb.gpuFrameActiveNs = gpu.frameActiveNs;
+        rfb.gpuActiveEnvelopeNs = gpu.activeEnvelopeNs;
+        rfb.gpuQueueDelayNs = gpu.queueDelayNs;
+        rfb.gpuValid = gpu.valid;
+        periodCtrl_.update(rfb, ceilNs);
+    } else if (gpu.valid) {
+        // Still capture startup GPU metrics for telemetry snapshot before warmup ends.
+        RateFeedback warmupFb{};
+        warmupFb.gpuBusyFraction = gpu.busyFraction;
+        warmupFb.gpuFrameActiveNs = gpu.frameActiveNs;
+        warmupFb.gpuQueueDelayNs = gpu.queueDelayNs;
+        warmupFb.gpuValid = true;
+        periodCtrl_.update(warmupFb, 0.0);
+    }
+
+    jitCtrl_.onPostPeriodUpdate(dtNs, periodFloorNs(), depth, frameMissed);
 }
 
 uint64_t PacerCore::computeJitWakeTime(uint64_t waitedDriverId, uint64_t nowNs, uint64_t timeoutNs,
                                        uint64_t callStartNs) const {
-    const uint64_t curPeriod = periodFloorNs();
-    if (!vrrActive_ || curPeriod == 0 || !anchored_) return 0;
-    if (timeoutNs != UINT64_MAX && timeoutNs < 2 * curPeriod) return 0;
-    if (workSamples_.count() < 4 || workEnvelopeNs_ == 0) return 0;
-    if (refreshDurationNs_ > 0 && curPeriod <= refreshDurationNs_) return 0;
-
+    if (!vrrActive_) return 0;
     const FrameRecord* rec = findFrame(waitedDriverId);
-    // If the waited frame just suffered a major miss, skip JIT sleep for instant recovery.
-    if (rec && rec->useTargetTime && rec->logicalTargetNs > 0 &&
-        nowNs > rec->logicalTargetNs + curPeriod / 2)
-        return 0;
-
-    const uint32_t depth = effectivePipelineDepth();
-    const uint64_t windowNs = uint64_t(depth) * curPeriod;
-    const uint64_t rawNeededNs = workEnvelopeNs_ + effectiveHeadroomNs();
-    const uint64_t neededNs = std::max(rawNeededNs, jitOffsetNs_);
-    if (neededNs + 150 * kUs >= windowNs) return 0; // GPU/CPU-bound: zero sleep
-
-    // Anchor to the waited frame's scheduled slot (absorbing small early-scanout jitter <=
-    // kJitEarlyWakeTolNs), clamping genuinely early wakes to nowNs to prevent sleep overshoot.
-    uint64_t baseSlotNs = nowNs;
-    bool genuinelyEarlyWake = false;
-    if (rec && rec->useTargetTime && rec->logicalTargetNs > 0) {
-        if (rec->logicalTargetNs <= nowNs) {
-            if ((nowNs - rec->logicalTargetNs) < curPeriod) baseSlotNs = rec->logicalTargetNs;
-        } else if ((rec->logicalTargetNs - nowNs) <= kJitEarlyWakeTolNs) {
-            baseSlotNs = rec->logicalTargetNs;
-        } else {
-            genuinelyEarlyWake = true;
-        }
-    } else if (lastScanoutNs_ > 0 && lastScanoutNs_ <= nowNs &&
-               (nowNs - lastScanoutNs_) < curPeriod) {
-        baseSlotNs = lastScanoutNs_;
+    JitWakeQuery q{};
+    q.waitedId = waitedDriverId;
+    q.nowNs = nowNs;
+    q.timeoutNs = timeoutNs;
+    q.callStartNs = callStartNs;
+    q.curPeriodNs = periodFloorNs();
+    q.refreshDurationNs = refreshDurationNs_;
+    q.pipelineDepth = effectivePipelineDepth();
+    q.anchored = grid_.anchored();
+    q.lastTargetNs = grid_.lastTarget();
+    q.lastScanoutNs = lastScanoutNs_;
+    q.lastScheduledId = lastScheduledId_;
+    q.hasWaitedRec = (rec != nullptr);
+    if (rec) {
+        q.waitedUseTargetTime = rec->useTargetTime;
+        q.waitedLogicalTargetNs = rec->logicalTargetNs;
     }
-
-    uint64_t targetSlotNs = baseSlotNs + windowNs;
-    // Anchor frame (waitedDriverId + depth) to the committed lastTargetNs_ grid to avoid
-    // depth-x slew amplification and oversleeping during fast-attack ramps.
-    if (!genuinelyEarlyWake && lastTargetNs_ >= baseSlotNs && lastScheduledId_ >= waitedDriverId &&
-        waitedDriverId + depth > lastScheduledId_) {
-        const uint64_t stepsAhead = (waitedDriverId + depth) - lastScheduledId_;
-        const uint64_t gridSlotNs = lastTargetNs_ + stepsAhead * curPeriod;
-        if (gridSlotNs > baseSlotNs && gridSlotNs <= baseSlotNs + windowNs + curPeriod)
-            targetSlotNs = gridSlotNs;
-    }
-
-    if (targetSlotNs <= neededNs) return 0;
-    uint64_t wakeNs = targetSlotNs - neededNs;
-    if (wakeNs <= nowNs + 100 * kUs) return 0;
-
-    // Cap JIT wake strictly before the next frame's scanout so single-threaded wait workers
-    // re-enter vkWaitForPresent2KHR before frame (waitedDriverId + 1) flips.
-    const uint64_t waitGap = std::min(kMinWaitGapNs, curPeriod / 3);
-    const uint64_t maxWakeNs = baseSlotNs + subSat(curPeriod, waitGap);
-    if (wakeNs > maxWakeNs) wakeNs = maxWakeNs;
-
-    if (timeoutNs != UINT64_MAX) {
-        const uint64_t callerLimit =
-            (UINT64_MAX - callStartNs >= timeoutNs) ? (callStartNs + timeoutNs) : UINT64_MAX;
-        if (wakeNs > callerLimit) wakeNs = callerLimit;
-    }
-    return wakeNs > nowNs ? wakeNs : 0;
+    return jitCtrl_.computeWakeTime(q);
 }
 
 void PacerCore::onFrameWake(uint64_t waitedDriverId, uint64_t nowNs, uint64_t sleptNs) {
@@ -936,26 +365,26 @@ PacerStatsSnapshot PacerCore::snapshot() const {
     s.pacedFrames = pacedFrames_;
     s.feedbackFrames = feedbackFrames_;
     s.missedTargets = missedTargets_;
-    s.reanchors = reanchors_;
+    s.reanchors = grid_.reanchors();
     s.targetFps = currentTargetFps();
-    s.gpuBusyPct = lastGpuMetrics_.valid ? (lastGpuMetrics_.busyFraction * 100.0) : 0.0;
+    s.gpuBusyPct = periodCtrl_.hasGpuMetrics() ? (periodCtrl_.lastBusyFraction() * 100.0) : 0.0;
     s.minVrrHz = vrrInfo_.minVrrHz;
     s.maxVrrHz = (vrrInfo_.maxVrrHz > 0.0)
                      ? vrrInfo_.maxVrrHz
                      : (refreshDurationNs_ > 0 ? (1e9 / double(refreshDurationNs_)) : 0.0);
-    s.gpuWorkAvgNs = gpuWorkEmaNs_;
-    s.gpuActiveAvgNs = gpuActiveEmaNs_;
-    s.gpuQueueDelayNs = lastGpuMetrics_.valid ? lastGpuMetrics_.queueDelayNs : 0;
-    s.workEnvelopeNs = workEnvelopeNs_;
-    s.compositorHeadroomNs = effectiveHeadroomNs();
+    s.gpuWorkAvgNs = jitCtrl_.gpuWorkAvgNs();
+    s.gpuActiveAvgNs = periodCtrl_.gpuActiveEmaNs();
+    s.gpuQueueDelayNs = periodCtrl_.hasGpuMetrics() ? periodCtrl_.lastQueueDelayNs() : 0;
+    s.workEnvelopeNs = jitCtrl_.workEnvelopeNs();
+    s.compositorHeadroomNs = jitCtrl_.effectiveHeadroomNs();
     s.scanErrAvgNs = scanErrEmaNs_;
-    s.compositorBiasNs = compositorBiasNs_;
+    s.compositorBiasNs = jitCtrl_.compositorBiasNs();
     s.jitDelayAvgNs = jitDelayEmaNs_;
     s.spinTailNs = observedSpinTailNs_;
     s.refreshDurationNs = refreshDurationNs_;
     s.pipelineDepth = effectivePipelineDepth();
     s.vrrActive = vrrActive_;
-    s.btrActive = inBtrZone_;
+    s.btrActive = periodCtrl_.inBtrZone();
     fillFrametimeStats(ftSamples_, &s);
     return s;
 }

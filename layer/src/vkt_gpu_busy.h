@@ -26,7 +26,7 @@ struct GpuSubmitSample {
 struct GpuBusyTelemetry {
     double busyFraction = 0.0;     // exact interval-union active GPU ratio in [0, 1]
     uint64_t frameActiveNs = 0;    // active GPU union time in the latest frame
-    uint64_t activeEnvelopeNs = 0; // fast-attack / slow-decay P65 active GPU frame time
+    uint64_t activeEnvelopeNs = 0; // fast-attack / smooth-decay P50 active GPU frame time
     uint64_t queueDelayNs = 0;     // damped anti-ping-pong queuing delay (ns)
     bool valid = false;
 };
@@ -39,6 +39,7 @@ public:
     static constexpr uint32_t kFrameWindow = 32;
     static constexpr uint32_t kBusyWindow = 16;
 
+    GpuBusyAccumulator();
     void reset();
 
     // Adds a harvested hardware [beginMonoNs, endMonoNs] execution interval.
@@ -61,15 +62,13 @@ private:
     };
 
     void updateDampedQueueDelay(uint64_t prevEnd, uint64_t frameEnd);
-    void updateActiveEnvelope(uint64_t frameActive);
     uint64_t selectBusyWindowStart(uint64_t prevEnd, uint64_t frameEnd) const;
 
     RollingRing<Interval, kMaxIntervals> intervals_{};
     mutable std::vector<Interval> clipScratch_;
     RollingRing<uint64_t, kFrameWindow> frameEnds_{};
     uint64_t lastFrameEndNs_ = 0;
-    RollingRing<uint64_t, kBusyWindow> frameActiveSamples_{};
-    uint64_t activeEnvelopeNs_ = 0;
+    EnvelopeTracker<kBusyWindow> activeEnvelope_{};
     int64_t dampedQueueDelayNs_ = 0;
     GpuBusyTelemetry lastTelemetry_{};
 };

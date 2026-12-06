@@ -67,7 +67,6 @@ inline constexpr uint64_t kDrmVrrBypassPollIntervalNs = 100 * kMs;
 inline constexpr uint64_t kCalibRefreshIntervalNs = 1 * kSec;
 inline constexpr uint64_t kMaxCalibDeviationNs = 5 * kMs;
 inline constexpr int64_t kMaxCalibDeltaNs = 60 * int64_t(kSec);
-inline constexpr double kMaxCalibDeltaDoubleNs = 6e10;
 
 // -------------------------------------------------------- DRM / EDID / VRR BTR
 
@@ -99,27 +98,19 @@ inline constexpr uint64_t kQueuedSubmitSlackNs = 50 * kUs;
 
 // ----------------------------------------------------- pacer & auto JIT tuning
 
-// Compositor early commit bias bounds (~1.5-2.0 ms typical on VRR).
-inline constexpr int64_t kCompositorVrrJumpBiasNs = int64_t(1500 * kUs);
+// Compositor early commit bias bounds (also caps outlier rejection).
 inline constexpr int64_t kMaxCompositorBiasNs = int64_t(4500 * kUs);
-inline constexpr int64_t kBiasOutlierNs = int64_t(4 * kMs);
 inline constexpr int64_t kBiasIntegralGainPct = 12;
 inline constexpr uint64_t kMinPresentLeadNs = 500 * kUs;
 
-// Auto JIT headroom & wake-offset hysteresis bounds before target scanout.
+// Auto JIT headroom & wake-offset bounds before target scanout.
 inline constexpr uint64_t kAutoHeadroomFloorNs = 2500 * kUs;
 inline constexpr uint64_t kMaxAutoHeadroomNs = 7000 * kUs;
-inline constexpr uint64_t kMaxLearnedHeadroomFloorNs = 4500 * kUs;
+inline constexpr uint32_t kHeadroomDecayShift = 5;
 inline constexpr uint64_t kMinWaitGapNs = 2000 * kUs;
 inline constexpr uint64_t kCompositorBiasHeadroomPadNs = 1000 * kUs;
 inline constexpr uint64_t kWorkEnvelopePadNs = 400 * kUs;
 inline constexpr uint64_t kJitEarlyWakeTolNs = 150 * kUs;
-inline constexpr uint64_t kJitOffsetDeadbandMinNs = 500 * kUs;
-inline constexpr uint64_t kJitOffsetDeadbandMaxNs = 1000 * kUs;
-inline constexpr uint32_t kJitOffsetDeadbandPct = 7;
-inline constexpr uint32_t kJitOffsetDownConfirmFrames = 30;
-inline constexpr double kJitOffsetReleaseSlewNsPerSec = 1.5 * double(kMs);
-inline constexpr double kJitOffsetMaxReleaseSlewNsPerSec = 15.0 * double(kMs);
 
 // Adaptive sleeper & hardware timed-wait limits.
 inline constexpr uint64_t kSleeperDefaultOvershootNs = 80 * kUs;
@@ -140,38 +131,18 @@ inline constexpr uint64_t kMaxWakeAgeNs = 500 * kMs;
 inline constexpr uint64_t kMaxFrametimeSampleNs = 2000 * kMs;
 inline constexpr uint64_t kStartupWarmupFrames = 8;
 
-// 97% GPU-busy deadband controller and two-tier qDelay saturation knee.
-inline constexpr double kGpuTargetBusy = 0.97;
-inline constexpr double kGpuTargetFloor = 0.88;
-inline constexpr double kGpuDeadbandHigh = 0.975;
-inline constexpr double kGpuDeadbandLowDelta = 0.018;
-inline constexpr double kGpuReleaseAimDelta = 0.010;
-inline constexpr double kCpuBoundGpuMax = 0.88;
-inline constexpr uint64_t kQueueDelayHoldNs = 400 * kUs;
-inline constexpr uint64_t kQueueDelayAttackNs = 600 * kUs;
-inline constexpr uint64_t kQueueDelayEmaAttackNs = 1200 * kUs;
-inline constexpr uint32_t kGpuEdgeCooldownFrames = 40;
-inline constexpr uint32_t kGpuEdgeRecoveryFrames = 150;
-inline constexpr uint32_t kMinCleanReleaseFrames = 24;
-inline constexpr uint64_t kMinValidDtCapNs = 40 * kMs;
-inline constexpr uint64_t kMaxValidDtCapNs = 80 * kMs;
-inline constexpr uint64_t kJitBigHeadroomNs = 4 * kMs;
+// 91-96% GPU-busy Robbins-Monro ceiling, CoDel standing-delay target & shared confirmation horizon.
+inline constexpr double kGpuTargetBusy = 0.96;
+inline constexpr double kGpuTargetFloor = 0.91;
+inline constexpr uint64_t kTargetQueueDelayNs = 400 * kUs;
+inline constexpr uint32_t kConfirmFrames = 30;
 
-// Asymmetric period-space slew-rate limits (ns/s).
-inline constexpr double kAttackSlewNsPerSec = 3.0 * double(kMs);
-inline constexpr double kFastAttackSlewNsPerSec = 25.0 * double(kMs);
-inline constexpr double kReleaseSlewNsPerSec = 0.6 * double(kMs);
-inline constexpr double kMaxReleaseSlewNsPerSec = 2.5 * double(kMs);
+// Symmetric period-space slew-rate limits (ns/s).
+inline constexpr double kPeriodSlewNsPerSec = 4.0 * double(kMs);
+inline constexpr double kFastSlewNsPerSec = 25.0 * double(kMs);
 
-// Kernel BTR guard bands around entry (T_max - 1250 us) and exit (T_max - 3750 us).
-inline constexpr uint64_t kBtrAboveGuardNs = 500 * kUs;
-inline constexpr uint64_t kBtrInsidePadNs = 750 * kUs;
-inline constexpr uint64_t kBtrExitGuardNs = 500 * kUs;
-inline constexpr uint64_t kBtrFastExitHeadroomNs = 2 * kMs;
-inline constexpr uint64_t kBtrFastExitJitNs = 6 * kMs;
-inline constexpr double kBtrFastExitMaxBusy = 0.55;
+// Kernel BTR Schmitt relay guard & entry confirmation.
+inline constexpr uint64_t kBtrGuardNs = 500 * kUs;
 inline constexpr uint32_t kBtrEnterConfirmFrames = 3;
-inline constexpr uint32_t kBtrExitConfirmFrames = 30;
-inline constexpr uint32_t kBtrFastExitConfirmFrames = 12;
 
 } // namespace vktuning
