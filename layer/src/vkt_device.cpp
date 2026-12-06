@@ -70,9 +70,10 @@ DevicePtr deviceCreate(VkInstance instance, VkPhysicalDevice phys, VkDevice devi
     }
     if (ds->cfg.enabled) {
         logMsg(ds->cfg,
-               "active (quarantine %llu MB, retained %llu MB, deferUnbind %d, resourceCache %d)",
+               "active (quarantine %llu MB, retained %llu MB, deferUnbind %d, resourceCache %d, "
+               "ignoreZeroInit %d)",
                asUll(ds->cfg.quarantineBudget >> 20), asUll(ds->cfg.retainedBudget >> 20),
-               int(ds->cfg.deferUnbind), int(ds->cfg.resourceCache));
+               int(ds->cfg.deferUnbind), int(ds->cfg.resourceCache), int(ds->cfg.ignoreZeroInit));
     }
     return ds;
 }

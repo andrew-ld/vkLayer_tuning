@@ -20,7 +20,7 @@ struct AllocParsed {
     bool cacheable = true;
 };
 
-AllocParsed parseAlloc(const VkMemoryAllocateInfo* info) {
+AllocParsed parseAlloc(const VkMemoryAllocateInfo* info, bool ignoreZeroInit) {
     AllocParsed a;
     if (!info) {
         a.cacheable = false;
@@ -45,6 +45,7 @@ AllocParsed parseAlloc(const VkMemoryAllocateInfo* info) {
             a.cacheable = false;
         }
     }
+    if (ignoreZeroInit) a.flags &= ~VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
     // Only BDA (without capture-replay, device-mask, or zero-initialize) is safe to pool.
     if ((a.flags & ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) != 0) a.cacheable = false;
     return a;
@@ -52,11 +53,28 @@ AllocParsed parseAlloc(const VkMemoryAllocateInfo* info) {
 
 // Non-sparse VRAM slabs (>= 1 MiB, DEVICE_LOCAL) are safe to pool without GPU sync when the app
 // enabled VK_EXT_zero_initialize_device_memory (allocations needing zeros set ZERO_INITIALIZE_BIT
-// and are excluded by parseAlloc).
+// and are excluded by parseAlloc unless cfg.ignoreZeroInit is enabled).
 bool canPoolNonSparse(const DeviceState* ds, const MemoryRec& rec) {
-    return ds->zeroInitControlEnabled && rec.cacheable && !rec.customAlloc &&
-           rec.size >= kNonSparsePoolMinBytes && rec.typeIndex < 32u &&
+    return (ds->zeroInitControlEnabled || ds->cfg.ignoreZeroInit) && rec.cacheable &&
+           !rec.customAlloc && rec.size >= kNonSparsePoolMinBytes && rec.typeIndex < 32u &&
            ((ds->deviceLocalTypeMask & (1u << rec.typeIndex)) != 0);
+}
+
+// Oversize best-fit reuse is safe for any non-lazy memory type where flush/invalidate size
+// alignment cannot fail (non-HOST_VISIBLE, or requestedSize aligned to nonCoherentAtomSize).
+bool canOversizeReuse(const DeviceState* ds, uint32_t typeIndex, VkDeviceSize requestedSize) {
+    if (requestedSize == 0 || typeIndex >= 32u) return false;
+    const uint32_t bit = 1u << typeIndex;
+    if ((ds->lazilyAllocatedTypeMask & bit) != 0) return false;
+    if ((ds->hostVisibleTypeMask & bit) != 0)
+        return ds->nonCoherentAtomSize > 0 && (requestedSize % ds->nonCoherentAtomSize) == 0;
+    return true;
+}
+
+VkDeviceSize maxReuseSize(const DeviceState* ds, uint32_t typeIndex, VkDeviceSize requestedSize) {
+    if (!canOversizeReuse(ds, typeIndex, requestedSize)) return requestedSize;
+    const VkDeviceSize slack = requestedSize / kPoolOversizeDivisor;
+    return (UINT64_MAX - requestedSize < slack) ? UINT64_MAX : requestedSize + slack;
 }
 
 // Caller holds memMtx.
@@ -106,15 +124,20 @@ void evictOneLocked(DeviceState* ds, std::unordered_map<uint64_t, MemoryRec>::it
     MemoryRec& rec = it->second;
     const VkDeviceMemory h = rec.handle;
     if (rec.inPool) {
-        PoolKey pk{rec.typeIndex, rec.allocFlags, rec.priorityBits, rec.bdaAlignment, rec.size};
+        PoolKey pk{rec.typeIndex, rec.allocFlags, rec.priorityBits, rec.bdaAlignment};
         auto pit = ds->pools.find(pk);
         if (pit != ds->pools.end()) {
-            auto& deq = pit->second;
-            if (!deq.empty() && deq.front() == h)
-                deq.pop_front();
-            else
-                deq.erase(std::remove(deq.begin(), deq.end(), h), deq.end());
-            if (deq.empty() && ds->pools.size() > kPoolRetainKeys) ds->pools.erase(pit);
+            auto& sizeMap = pit->second;
+            auto sit = sizeMap.find(rec.size);
+            if (sit != sizeMap.end()) {
+                auto& deq = sit->second;
+                if (!deq.empty() && deq.front() == h)
+                    deq.pop_front();
+                else
+                    deq.erase(std::remove(deq.begin(), deq.end(), h), deq.end());
+                if (deq.empty()) sizeMap.erase(sit);
+            }
+            if (sizeMap.empty() && ds->pools.size() > kPoolRetainKeys) ds->pools.erase(pit);
         }
         rec.inPool = false;
     }
@@ -243,49 +266,61 @@ bool needsEvictLocked(const DeviceState* ds) {
 }
 
 // Caller holds mtx and memMtx.
-VkDeviceMemory tryPopReusableMemoryLocked(DeviceState* ds, const PoolKey& key, bool* needEvict) {
+VkDeviceMemory tryPopReusableMemoryLocked(DeviceState* ds, const PoolKey& key,
+                                          VkDeviceSize requestedSize, bool* needEvict) {
     auto pit = ds->pools.find(key);
     if (pit == ds->pools.end()) return VK_NULL_HANDLE;
 
-    auto& deq = pit->second;
+    auto& sizeMap = pit->second;
+    const VkDeviceSize maxSize = maxReuseSize(ds, key.typeIndex, requestedSize);
     const uint64_t safeBefore = ds->clock.safeBound();
     VkDeviceMemory reused = VK_NULL_HANDLE;
-    for (size_t i = 0; i < deq.size();) {
-        const VkDeviceMemory h = deq[i];
-        auto it = ds->mem.find(keyOf(h));
-        if (it == ds->mem.end() || !it->second.quarantined || !it->second.cacheable) {
-            if (it != ds->mem.end() && it->second.inPool) {
-                it->second.inPool = false;
-                *needEvict = true;
+    for (auto sit = sizeMap.lower_bound(requestedSize);
+         sit != sizeMap.end() && sit->first <= maxSize;) {
+        auto& deq = sit->second;
+        for (size_t i = 0; i < deq.size();) {
+            const VkDeviceMemory h = deq[i];
+            auto it = ds->mem.find(keyOf(h));
+            if (it == ds->mem.end() || !it->second.quarantined || !it->second.cacheable) {
+                if (it != ds->mem.end() && it->second.inPool) {
+                    it->second.inPool = false;
+                    *needEvict = true;
+                }
+                deq.erase(deq.begin() + ptrdiff_t(i));
+                continue;
+            }
+            if (it->second.stamp != 0 && it->second.stamp >= safeBefore) break;
+            if (referencedByTracker(ds, h)) {
+                ++i;
+                continue;
             }
             deq.erase(deq.begin() + ptrdiff_t(i));
-            continue;
+            it->second.quarantined = false;
+            it->second.inPool = false;
+            if (it->second.sparseQuarantined) {
+                it->second.sparseQuarantined = false;
+                ds->sparseQuarantineCount.fetch_sub(1, std::memory_order_relaxed);
+            }
+            if (ds->pageableMemoryEnabled && ds->drv.SetDeviceMemoryPriorityEXT &&
+                it->second.priorityBits != 0)
+                ds->drv.SetDeviceMemoryPriorityEXT(ds->device, h,
+                                                   bitsToPriority(it->second.priorityBits));
+            ds->quarantineBytes.fetch_sub(it->second.size, std::memory_order_relaxed);
+            ds->stats.memPoolHits++;
+            if (sit->first > requestedSize) ds->stats.memPoolBestFit++;
+            ds->stats.memPoolHitBytes.fetch_add(it->second.size, std::memory_order_relaxed);
+            ds->quarantineStale++;
+            compactQuarantineLocked(ds);
+            reused = h;
+            break;
         }
-        if (it->second.stamp != 0 && it->second.stamp >= safeBefore) break;
-        if (referencedByTracker(ds, h)) {
-            ++i;
-            continue;
-        }
-        deq.erase(deq.begin() + ptrdiff_t(i));
-        it->second.quarantined = false;
-        it->second.inPool = false;
-        if (it->second.sparseQuarantined) {
-            it->second.sparseQuarantined = false;
-            ds->sparseQuarantineCount.fetch_sub(1, std::memory_order_relaxed);
-        }
-        if (ds->pageableMemoryEnabled && ds->drv.SetDeviceMemoryPriorityEXT &&
-            it->second.priorityBits != 0)
-            ds->drv.SetDeviceMemoryPriorityEXT(ds->device, h,
-                                               bitsToPriority(it->second.priorityBits));
-        ds->quarantineBytes.fetch_sub(it->second.size, std::memory_order_relaxed);
-        ds->stats.memPoolHits++;
-        ds->stats.memPoolHitBytes.fetch_add(it->second.size, std::memory_order_relaxed);
-        ds->quarantineStale++;
-        compactQuarantineLocked(ds);
-        reused = h;
-        break;
+        if (deq.empty())
+            sit = sizeMap.erase(sit);
+        else
+            ++sit;
+        if (reused != VK_NULL_HANDLE) break;
     }
-    if (deq.empty() && ds->pools.size() > kPoolRetainKeys) ds->pools.erase(pit);
+    if (sizeMap.empty() && ds->pools.size() > kPoolRetainKeys) ds->pools.erase(pit);
     return reused;
 }
 
@@ -304,12 +339,13 @@ void holdLocked(DeviceState* ds, VkDeviceMemory memory, MemoryRec& rec, bool poo
             rec.priorityBits != 0)
             ds->drv.SetDeviceMemoryPriorityEXT(ds->device, memory, 0.0f);
         ds->quarantine.push_back(memory);
-        PoolKey key{rec.typeIndex, rec.allocFlags, rec.priorityBits, rec.bdaAlignment, rec.size};
+        PoolKey key{rec.typeIndex, rec.allocFlags, rec.priorityBits, rec.bdaAlignment};
+        auto& deq = ds->pools[key][rec.size];
         // Keep immediately-reusable non-sparse slabs (stamp == 0) ahead of stamped sparse entries.
         if (rec.stamp == 0)
-            ds->pools[key].push_front(memory);
+            deq.push_front(memory);
         else
-            ds->pools[key].push_back(memory);
+            deq.push_back(memory);
     } else {
         rec.cacheable = false;
         ds->nonCacheableQuarantine.push_back(memory);
@@ -376,7 +412,7 @@ VkResult dAllocateMemory(DeviceState* ds, const VkMemoryAllocateInfo* info,
                          const VkAllocationCallbacks* alloc, VkDeviceMemory* out) {
     if (!ds->cfg.enabled) return ds->drv.AllocateMemory(ds->device, info, alloc, out);
 
-    const AllocParsed parsed = parseAlloc(info);
+    const AllocParsed parsed = parseAlloc(info, ds->cfg.ignoreZeroInit);
     // Pooled handles have no application allocation callbacks.
     const bool allowReuse = parsed.cacheable && (alloc == nullptr);
     VkDeviceMemory reused = VK_NULL_HANDLE;
@@ -399,8 +435,8 @@ VkResult dAllocateMemory(DeviceState* ds, const VkMemoryAllocateInfo* info,
             std::lock_guard<std::mutex> memLk(ds->memMtx);
             if (allowReuse) {
                 const PoolKey key{info->memoryTypeIndex, parsed.flags, parsed.priorityBits,
-                                  parsed.bdaAlignment, info->allocationSize};
-                reused = tryPopReusableMemoryLocked(ds, key, &needEvict);
+                                  parsed.bdaAlignment};
+                reused = tryPopReusableMemoryLocked(ds, key, info->allocationSize, &needEvict);
             }
             if (needEvict) collectEvictLocked(ds, freeOut, false);
         }

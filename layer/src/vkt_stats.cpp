@@ -30,7 +30,8 @@ int formatCacheStats(const DeviceState* ds, char* out, size_t n) {
     const uint64_t relCoalesced = subSat(relTiles, relOps);
     return snprintf(
         out, n,
-        "mem.allocs=%llu mem.uncacheable=%llu mem.frees=%llu mem.poolHits=%llu mem.poolHitMB=%llu "
+        "mem.allocs=%llu mem.uncacheable=%llu mem.frees=%llu mem.poolHits=%llu "
+        "mem.poolBestFit=%llu mem.poolHitMB=%llu "
         "mem.pooled=%llu mem.evicted=%llu mem.evictedMB=%llu mem.evictBatches=%llu "
         "mem.evictMulti=%llu mem.evictMaxBatch=%llu mem.evictDeferred=%llu mem.oomRetries=%llu "
         "mem.poolMB=%llu mem.poolPeakMB=%llu | "
@@ -43,12 +44,12 @@ int formatCacheStats(const DeviceState* ds, char* out, size_t n) {
         "res.creates=%llu res.destroys=%llu res.cacheHits=%llu res.destroyDeferred=%llu "
         "res.trackerMissing=%llu res.trackerInvalidations=%llu",
         asUll(memAllocs), asUll(loadRelaxed(st.memUncacheable)), asUll(memFrees),
-        asUll(loadRelaxed(st.memPoolHits)), asUll(loadRelaxed(st.memPoolHitBytes) >> 20),
-        asUll(loadRelaxed(st.memPooled)), asUll(loadRelaxed(st.memEvicted)),
-        asUll(loadRelaxed(st.memEvictedBytes) >> 20), asUll(loadRelaxed(st.memEvictBatches)),
-        asUll(loadRelaxed(st.memEvictMulti)), asUll(loadRelaxed(st.memEvictMaxBatch)),
-        asUll(loadRelaxed(st.memEvictDeferred)), asUll(loadRelaxed(st.memOomRetries)),
-        asUll(loadRelaxed(ds->quarantineBytes) >> 20),
+        asUll(loadRelaxed(st.memPoolHits)), asUll(loadRelaxed(st.memPoolBestFit)),
+        asUll(loadRelaxed(st.memPoolHitBytes) >> 20), asUll(loadRelaxed(st.memPooled)),
+        asUll(loadRelaxed(st.memEvicted)), asUll(loadRelaxed(st.memEvictedBytes) >> 20),
+        asUll(loadRelaxed(st.memEvictBatches)), asUll(loadRelaxed(st.memEvictMulti)),
+        asUll(loadRelaxed(st.memEvictMaxBatch)), asUll(loadRelaxed(st.memEvictDeferred)),
+        asUll(loadRelaxed(st.memOomRetries)), asUll(loadRelaxed(ds->quarantineBytes) >> 20),
         asUll(loadRelaxed(st.memPoolPeakBytes) >> 20), asUll(sparseCalls), asUll(sparseSubmitted),
         asUll(sparseSkipped), asUll(sparseFastPath), asUll(sparseOpsIn), asUll(sparseOpsDropped),
         asUll(loadRelaxed(st.sparseOpsCoalesced)), asUll(loadRelaxed(st.sparseUnbindsDeferred)),

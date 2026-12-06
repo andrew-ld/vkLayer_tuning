@@ -13,12 +13,13 @@
 namespace vktuning {
 
 struct Config {
-    bool layerDisabled = false; // VK_TUNING_DISABLE=1 disables both sparse cache and pacer
-    bool enabled = true;        // sparse bind cache active (cleared if sparseBinding unused)
-    bool deferUnbind = true;    // keep unbound tiles mapped
-    bool resourceCache = true;  // resurrect identical destroyed resources
-    bool log = true;            // configuration and statistics on stderr
-    bool statsFile = true;      // append statistics to statsFilePath
+    bool layerDisabled = false;  // VK_TUNING_DISABLE=1 disables both sparse cache and pacer
+    bool enabled = true;         // sparse bind cache active (cleared if sparseBinding unused)
+    bool deferUnbind = true;     // keep unbound tiles mapped
+    bool resourceCache = true;   // resurrect identical destroyed resources
+    bool ignoreZeroInit = false; // ignore VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT for pooling
+    bool log = true;             // configuration and statistics on stderr
+    bool statsFile = true;       // append statistics to statsFilePath
     char statsFilePath[256] = "";
     // Presented frames between statistics lines; 0 reports only at device exit.
     uint32_t statsEveryFrames = kDefaultStatsEveryFrames;
@@ -39,6 +40,7 @@ struct Config {
         c.enabled = !c.layerDisabled;
         c.deferUnbind = envFlag("VK_TUNING_DEFER_UNBIND", true);
         c.resourceCache = envFlag("VK_TUNING_RESOURCE_CACHE", true);
+        c.ignoreZeroInit = envFlag("VK_TUNING_IGNORE_ZERO_INIT", false);
         c.log = envFlag("VK_TUNING_LOG", true);
         c.statsFile = envFlag("VK_TUNING_STATS", true);
         const uint64_t every = envU64("VK_TUNING_STATS_EVERY_FRAMES", kDefaultStatsEveryFrames);

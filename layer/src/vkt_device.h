@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -49,23 +50,23 @@ struct PoolKey {
     uint32_t flags = 0;
     uint32_t priorityBits = kDefaultPriorityBits;
     uint32_t bdaAlignment = 0;
-    VkDeviceSize size = 0;
     bool operator==(const PoolKey& o) const {
         return typeIndex == o.typeIndex && flags == o.flags && priorityBits == o.priorityBits &&
-               bdaAlignment == o.bdaAlignment && size == o.size;
+               bdaAlignment == o.bdaAlignment;
     }
 };
 
 struct PoolKeyHash {
     size_t operator()(const PoolKey& k) const {
-        uint64_t h = uint64_t(k.size) * 0x9E3779B97F4A7C15ull;
-        h ^= uint64_t(k.typeIndex) * 0xC2B2AE3D27D4EB4Full;
+        uint64_t h = uint64_t(k.typeIndex) * 0xC2B2AE3D27D4EB4Full;
         h ^= uint64_t(k.flags) * 0x165667B19E3779F9ull;
         h ^= uint64_t(k.priorityBits) * 0x85EBCA77C2B2AE63ull;
         h ^= uint64_t(k.bdaAlignment) * 0x27D4EB2F165667C5ull;
         return size_t(mix64(h));
     }
 };
+
+using PoolSizeMap = std::map<VkDeviceSize, std::deque<VkDeviceMemory>>;
 
 struct ImageDesc {
     VkImageCreateInfo ci{};
@@ -161,6 +162,7 @@ struct Stats {
     // Memory pool & quarantine (mem.*)
     std::atomic<uint64_t> memUncacheable{0};
     std::atomic<uint64_t> memPoolHits{0};
+    std::atomic<uint64_t> memPoolBestFit{0};
     std::atomic<VkDeviceSize> memPoolHitBytes{0};
     std::atomic<uint64_t> memPooled{0};
     std::atomic<uint64_t> memEvicted{0};
@@ -203,6 +205,9 @@ struct DeviceState : public MemRefSink {
     std::vector<QueueKind> queueFamilyKinds;
     std::vector<bool> queueFamilyCanTimestamp;
     uint32_t deviceLocalTypeMask = 0;
+    uint32_t hostVisibleTypeMask = 0;
+    uint32_t lazilyAllocatedTypeMask = 0;
+    VkDeviceSize nonCoherentAtomSize = 0;
     bool pageableMemoryEnabled = false;
     bool zeroInitControlEnabled = false;
 
@@ -232,7 +237,7 @@ struct DeviceState : public MemRefSink {
     std::unordered_map<uint64_t, MemoryRec> mem;
     // Trackers + in-flight release batches holding at least one ref per memory.
     std::unordered_map<uint64_t, uint32_t> memTrackers;
-    std::unordered_map<PoolKey, std::deque<VkDeviceMemory>, PoolKeyHash> pools;
+    std::unordered_map<PoolKey, PoolSizeMap, PoolKeyHash> pools;
     std::vector<VkDeviceMemory> quarantine;
     // Non-cacheable quarantined memories waiting solely to be freed, kept
     // separate so eviction does not scan cacheable quarantine entries.

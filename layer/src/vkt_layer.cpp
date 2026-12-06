@@ -546,11 +546,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateDevice(VkPhysicalDevice physicalDevice,
 
     const Config devCfg = Config::fromEnv();
     PacerDeviceCaps pacerCaps{};
+    VkDeviceSize nonCoherentAtomSize = 0;
     if (li->GetPhysicalDeviceProperties) {
         VkPhysicalDeviceProperties props{};
         li->GetPhysicalDeviceProperties(physicalDevice, &props);
         if (props.limits.timestampPeriod > 0.0f)
             pacerCaps.timestampPeriod = props.limits.timestampPeriod;
+        nonCoherentAtomSize = props.limits.nonCoherentAtomSize;
     }
 
     const bool hasSwapchainExt =
@@ -566,16 +568,24 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateDevice(VkPhysicalDevice physicalDevice,
     const DriverFns fns = loadDriverFns(nextGDPA, *pDevice);
     DevicePtr ds = deviceCreate(li->instance, physicalDevice, *pDevice, pCreateInfo, &fns);
     ds->nextGDPA = nextGDPA;
+    ds->nonCoherentAtomSize = nonCoherentAtomSize;
     if (li->GetPhysicalDeviceMemoryProperties) {
         VkPhysicalDeviceMemoryProperties memProps{};
         li->GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
-        uint32_t mask = 0;
+        uint32_t localMask = 0;
+        uint32_t hostVisMask = 0;
+        uint32_t lazyMask = 0;
         const uint32_t count = std::min<uint32_t>(memProps.memoryTypeCount, 32u);
         for (uint32_t i = 0; i < count; ++i) {
-            if ((memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
-                mask |= (1u << i);
+            const VkMemoryPropertyFlags pf = memProps.memoryTypes[i].propertyFlags;
+            const uint32_t bit = 1u << i;
+            if ((pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) localMask |= bit;
+            if ((pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) hostVisMask |= bit;
+            if ((pf & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) lazyMask |= bit;
         }
-        ds->deviceLocalTypeMask = mask;
+        ds->deviceLocalTypeMask = localMask;
+        ds->hostVisibleTypeMask = hostVisMask;
+        ds->lazilyAllocatedTypeMask = lazyMask;
     }
     const auto* appZeroInit = findPNext<VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT>(
         pCreateInfo->pNext,

@@ -72,6 +72,7 @@ All settings are optional; defaults work automatically out of the box.
 | --- | --- | --- |
 | `VK_TUNING_QUARANTINE_MB` | `2048` | VRAM budget (MB) for pooled memory reuse |
 | `VK_TUNING_RETAINED_MB` | `2048` | VRAM budget (MB) for deferred sparse unbinds |
+| `VK_TUNING_IGNORE_ZERO_INIT` | `0` | Set to `1` to pool and reuse zero-initialized VRAM allocations (experimental; may improve hit rates in some games) |
 | `VK_TUNING_DEFER_UNBIND` | `1` | Set to `0` to disable deferred sparse unbinds and redundant-bind filtering |
 | `VK_TUNING_RESOURCE_CACHE` | `1` | Set to `0` to disable reusing destroyed sparse images and buffers |
 | `VK_TUNING_RESOURCE_CACHE_MAX` | `512` | Maximum number of cached sparse resources |
