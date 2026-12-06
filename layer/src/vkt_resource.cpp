@@ -224,7 +224,7 @@ bool cacheRetireLocked(DeviceState* ds, CachedRes& e, std::vector<CachedRes>& ev
     const CachedRes& stored = ds->cache[slot];
     ds->cacheIndex.emplace(stored.isImage ? stored.imageDesc.hash : stored.bufferDesc.hash, slot);
     ds->cacheFifo.emplace_back(slot, stored.seq);
-    ds->stats.resourcesDestroyDeferred++;
+    ds->stats.resDestroyDeferred++;
     return true;
 }
 
@@ -239,8 +239,8 @@ bool tryResurrectCached(DeviceState* ds, uint64_t hash, DescMapT& descMap, Match
         const size_t slot = it->second;
         HandleT hit = VK_NULL_HANDLE;
         takeHandleAndDesc(c, &hit, descMap);
-        ds->stats.resourceCreates++;
-        ds->stats.resourcesResurrected++;
+        ds->stats.resCreates++;
+        ds->stats.resCacheHits++;
         c = CachedRes{};
         ds->cacheIndex.erase(it);
         ds->cacheFree.push_back(slot);
@@ -310,7 +310,7 @@ bool destroyResourceLocked(DeviceState* ds, HandleT handle, bool isImage,
     auto it = descMap.find(key);
     if (it != descMap.end()) {
         found = true;
-        ds->stats.resourceDestroys++;
+        ds->stats.resDestroys++;
         desc = std::move(it->second);
         descMap.erase(it);
         mapped = dropTracker(ds, key, isImage);
@@ -371,7 +371,7 @@ Tracker* bufferTracker(DeviceState* ds, VkBuffer buffer) {
     if (it != ds->bufferTrackers.end()) return it->second.get();
     auto dit = ds->buffers.find(key);
     if (dit == ds->buffers.end()) {
-        ds->stats.trackerMissing++;
+        ds->stats.resTrackerMissing++;
         return nullptr;
     }
     auto t = std::make_unique<Tracker>();
@@ -389,7 +389,7 @@ Tracker* imageTracker(DeviceState* ds, VkImage image) {
     if (it != ds->imageTrackers.end()) return it->second.get();
     auto dit = ds->images.find(key);
     if (dit == ds->images.end()) {
-        ds->stats.trackerMissing++;
+        ds->stats.resTrackerMissing++;
         return nullptr;
     }
     const ImageDesc& d = dit->second;
@@ -465,7 +465,7 @@ VkResult dCreateImage(DeviceState* ds, const VkImageCreateInfo* ci,
 
     std::lock_guard<std::mutex> lk(ds->mtx);
     ds->images[keyOf(*out)] = std::move(desc);
-    ds->stats.resourceCreates++;
+    ds->stats.resCreates++;
     return r;
 }
 
@@ -525,7 +525,7 @@ VkResult dCreateBuffer(DeviceState* ds, const VkBufferCreateInfo* ci,
 
     std::lock_guard<std::mutex> lk(ds->mtx);
     ds->buffers[keyOf(*out)] = std::move(desc);
-    ds->stats.resourceCreates++;
+    ds->stats.resCreates++;
     return r;
 }
 

@@ -37,6 +37,7 @@ inline constexpr double kMaxVrrHzBound = 1000.0;
 
 inline constexpr VkDeviceSize kBufferPageSize = 64ull * 1024ull;
 inline constexpr VkDeviceSize kImageTileEstimate = 64ull * 1024ull;
+inline constexpr VkDeviceSize kNonSparsePoolMinBytes = 1ull << 20; // 1 MiB non-sparse VRAM slab
 inline constexpr uint32_t kRecMask = 0x3FFFFFFFu;
 inline constexpr uint32_t kRecUnknown = kRecMask;
 inline constexpr uint32_t kPageFlagNoDefer = 1u << 30;

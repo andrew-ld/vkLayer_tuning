@@ -425,7 +425,7 @@ bool rangeHasLiveMatch(const Tracker* t, const BindRecord& expected, uint32_t fi
 // Removes dead entries from ds->retained while another tile keeps retainedBytes > 0.
 // Caller holds ds->mtx.
 void compactRetainedLocked(DeviceState* ds) {
-    ds->stats.retainedCompactions.fetch_add(1, std::memory_order_relaxed);
+    ds->stats.sparseCompactions.fetch_add(1, std::memory_order_relaxed);
     compactVector(ds->retained, [ds](const RetainedRange& r) {
         auto tit = ds->trackerById.find(r.trackerId);
         if (tit == ds->trackerById.end()) return false;
@@ -713,7 +713,7 @@ void waitCrossQueueReleasesLocked(DeviceState* ds, int clockSlot, uint32_t bindI
             if (overlap) waitFences.push_back(pr.fence);
         }
         if (waitFences.empty() || !ds->drv.WaitForFences) break;
-        ds->stats.releaseWaits.fetch_add(1, std::memory_order_relaxed);
+        ds->stats.sparseRelWaits.fetch_add(1, std::memory_order_relaxed);
         lk.unlock();
         const VkResult wr = ds->drv.WaitForFences(ds->device, uint32_t(waitFences.size()),
                                                   waitFences.data(), VK_TRUE, UINT64_MAX);
@@ -955,7 +955,7 @@ void invalidateDeviceGroupBatch(DeviceState* ds, const VkBindSparseInfo& in, Scr
         const VkDeviceSize before = t->retainedBytes;
         recordTouched(s, t->id, before);
         t->invalidateAll();
-        ds->stats.trackerInvalidations.fetch_add(1, std::memory_order_relaxed);
+        ds->stats.resTrackerInvalidations.fetch_add(1, std::memory_order_relaxed);
         s.retainedDelta += int64_t(t->retainedBytes) - int64_t(before);
         for (uint32_t k = 0; k < bindCount; ++k)
             t->noteUntrackedBind(binds[k].memory);
@@ -1130,7 +1130,7 @@ void invalidateFailedBatchLocked(DeviceState* ds, const std::vector<TouchedTrack
         Tracker* t = tit->second;
         std::lock_guard<SpinLock> tlk(t->mtx);
         t->invalidateAll();
-        ds->stats.trackerInvalidations.fetch_add(1, std::memory_order_relaxed);
+        ds->stats.resTrackerInvalidations.fetch_add(1, std::memory_order_relaxed);
         ds->retainedBytes = subSat(ds->retainedBytes, tt.prevRetained);
     }
     if (ds->retainedBytes == 0) ds->retained.clear();
@@ -1148,7 +1148,7 @@ void commitBatchRetainsLocked(DeviceState* ds, int clockSlot, const Scratch& s) 
         for (const RetainEvent& ev : s.retains) {
             ds->retained.push_back(RetainedRange{ev.trackerId, ev.expected, ev.firstPage,
                                                  ev.pageCount, stamp, clockSlot});
-            ds->stats.unbindsRetained++;
+            ds->stats.sparseUnbindsDeferred++;
         }
     }
     if (ds->retainedBytes == 0) {
@@ -1159,7 +1159,7 @@ void commitBatchRetainsLocked(DeviceState* ds, int clockSlot, const Scratch& s) 
         compactRetainedLocked(ds);
     }
     ds->retainedBytesAtomic.store(ds->retainedBytes, std::memory_order_relaxed);
-    updateAtomicMax(ds->stats.peakRetained, ds->retainedBytes);
+    updateAtomicMax(ds->stats.sparseRetainedPeakBytes, ds->retainedBytes);
 }
 
 VkBindSparseInfo buildReleaseBindInfo(ReleaseScratch& r) {
@@ -1213,10 +1213,10 @@ void finalizeReleaseSubmitLocked(DeviceState* ds, int clockSlot, VkFence release
         ds->pendingReleases.push_back(std::move(pr));
         ds->pendingReleaseCount.store(uint32_t(ds->pendingReleases.size()),
                                       std::memory_order_relaxed);
-        ds->stats.releases++;
-        ds->stats.releaseOps.fetch_add(releaseOpCount, std::memory_order_relaxed);
-        ds->stats.releaseTiles.fetch_add(released.tiles, std::memory_order_relaxed);
-        ds->stats.releasedBytes.fetch_add(released.bytes, std::memory_order_relaxed);
+        ds->stats.sparseRelBatches++;
+        ds->stats.sparseRelOps.fetch_add(releaseOpCount, std::memory_order_relaxed);
+        ds->stats.sparseRelTiles.fetch_add(released.tiles, std::memory_order_relaxed);
+        ds->stats.sparseRelBytes.fetch_add(released.bytes, std::memory_order_relaxed);
     } else {
         // Submit failed: release handle busy marks and fence, keep r.memKeys attached in
         // memTrackers, and invalidate touched trackers so future unbinds are never dropped.
@@ -1230,7 +1230,7 @@ void finalizeReleaseSubmitLocked(DeviceState* ds, int clockSlot, VkFence release
             std::lock_guard<SpinLock> tlk(t->mtx);
             const VkDeviceSize prev = t->retainedBytes;
             t->invalidateAll();
-            ds->stats.trackerInvalidations.fetch_add(1, std::memory_order_relaxed);
+            ds->stats.resTrackerInvalidations.fetch_add(1, std::memory_order_relaxed);
             ds->retainedBytes = subSat(ds->retainedBytes, prev);
         }
         if (ds->retainedBytes == 0) ds->retained.clear();
@@ -1350,12 +1350,12 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
     }
 
     HotStatStripe& hs = ds->stats.local();
-    hs.bindCalls.fetch_add(1, std::memory_order_relaxed);
-    hs.filterCalls.fetch_add(s.filtered, std::memory_order_relaxed);
-    if (fastPath) hs.bindFastPath.fetch_add(1, std::memory_order_relaxed);
+    hs.sparseCalls.fetch_add(1, std::memory_order_relaxed);
+    hs.sparseOpsIn.fetch_add(s.filtered, std::memory_order_relaxed);
+    if (fastPath) hs.sparseFastPath.fetch_add(1, std::memory_order_relaxed);
 
     if (r != VK_SUCCESS) {
-        hs.bindsSubmitted.fetch_add(1, std::memory_order_relaxed);
+        hs.sparseSubmitted.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lk(ds->mtx);
         invalidateFailedBatchLocked(ds, s.touchedTrackers);
         return r;
@@ -1367,11 +1367,12 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
     }
 
     if (skipDriver)
-        hs.bindsSkipped.fetch_add(1, std::memory_order_relaxed);
+        hs.sparseSkipped.fetch_add(1, std::memory_order_relaxed);
     else
-        hs.bindsSubmitted.fetch_add(1, std::memory_order_relaxed);
-    if (dropped != 0) hs.bindsDropped.fetch_add(dropped, std::memory_order_relaxed);
-    if (coalesced != 0) ds->stats.bindsCoalesced.fetch_add(coalesced, std::memory_order_relaxed);
+        hs.sparseSubmitted.fetch_add(1, std::memory_order_relaxed);
+    if (dropped != 0) hs.sparseOpsDropped.fetch_add(dropped, std::memory_order_relaxed);
+    if (coalesced != 0)
+        ds->stats.sparseOpsCoalesced.fetch_add(coalesced, std::memory_order_relaxed);
 
     releaseRetained(ds, queue, clockSlot);
     return r;
@@ -1421,7 +1422,7 @@ void releaseRetained(DeviceState* ds, VkQueue queue, int clockSlot) {
                     syncReleaseBusyCountLocked(ds);
                 }
             } else if (safeEst > 0) {
-                ds->stats.releaseSoftDeferred.fetch_add(1, std::memory_order_relaxed);
+                ds->stats.sparseRelDeferred.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }

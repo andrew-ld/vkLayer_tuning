@@ -102,6 +102,8 @@ void loadInstanceFns(PFN_vkGetInstanceProcAddr nextGIPA, LayerInstance* owner, b
                      bool hasSurfaceCaps2) {
     loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceProperties",
                    owner->GetPhysicalDeviceProperties);
+    loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceMemoryProperties",
+                   owner->GetPhysicalDeviceMemoryProperties);
     loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceFeatures2",
                    owner->GetPhysicalDeviceFeatures2);
     loadInstanceFn(nextGIPA, owner->instance, "vkEnumerateDeviceExtensionProperties",
@@ -564,6 +566,22 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateDevice(VkPhysicalDevice physicalDevice,
     const DriverFns fns = loadDriverFns(nextGDPA, *pDevice);
     DevicePtr ds = deviceCreate(li->instance, physicalDevice, *pDevice, pCreateInfo, &fns);
     ds->nextGDPA = nextGDPA;
+    if (li->GetPhysicalDeviceMemoryProperties) {
+        VkPhysicalDeviceMemoryProperties memProps{};
+        li->GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
+        uint32_t mask = 0;
+        const uint32_t count = std::min<uint32_t>(memProps.memoryTypeCount, 32u);
+        for (uint32_t i = 0; i < count; ++i) {
+            if ((memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
+                mask |= (1u << i);
+        }
+        ds->deviceLocalTypeMask = mask;
+    }
+    const auto* appZeroInit = findPNext<VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT>(
+        pCreateInfo->pNext,
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT);
+    ds->zeroInitControlEnabled =
+        appZeroInit != nullptr && appZeroInit->zeroInitializeDeviceMemory == VK_TRUE;
     ds->pageableMemoryEnabled =
         createPatch.pageableMemoryEnabled && fns.SetDeviceMemoryPriorityEXT != nullptr;
     ds->queueFamilyKinds = queryQueueFamilyKinds(li, physicalDevice, &pacerCaps.timestampBits,

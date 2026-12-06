@@ -132,6 +132,7 @@ void deviceDestroy(DeviceState* ds) {
     ds->quarantine.clear();
     ds->nonCacheableQuarantine.clear();
     ds->quarantineBytes.store(0, std::memory_order_relaxed);
+    ds->sparseQuarantineCount.store(0, std::memory_order_relaxed);
     ds->nonCacheableCount.store(0, std::memory_order_relaxed);
     ds->dirtyPoolCount.store(0, std::memory_order_relaxed);
     ds->pendingReleaseCount.store(0, std::memory_order_relaxed);

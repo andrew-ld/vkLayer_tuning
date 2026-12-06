@@ -31,13 +31,14 @@ struct MemoryRec {
     uint32_t allocFlags = 0;
     uint32_t priorityBits = kDefaultPriorityBits;
     uint32_t bdaAlignment = 0;
-    bool sparse = false;      // has been referenced by a sparse bind
-    bool quarantined = false; // freed by app, still owned by the layer
-    bool cacheable = false;   // may be handed back out from the reuse pool
-    bool inPool = false;      // currently indexed in ds->pools
-    bool dirtyPool = false;   // flipped to !cacheable while quarantined in ds->quarantine
-    bool customAlloc = false; // allocated with application VkAllocationCallbacks
-    bool hostMapped = false;  // currently host-mapped via vkMapMemory/2
+    bool sparse = false;            // has been referenced by a sparse bind
+    bool quarantined = false;       // freed by app, still owned by the layer
+    bool sparseQuarantined = false; // quarantined entry awaiting GPU safety clock
+    bool cacheable = false;         // may be handed back out from the reuse pool
+    bool inPool = false;            // currently indexed in ds->pools
+    bool dirtyPool = false;         // flipped to !cacheable while quarantined in ds->quarantine
+    bool customAlloc = false;       // allocated with application VkAllocationCallbacks
+    bool hostMapped = false;        // currently host-mapped via vkMapMemory/2
     uint64_t stamp = 0;
     bool hasAlloc = false;
     VkAllocationCallbacks alloc{};
@@ -133,14 +134,14 @@ struct DeferredResDestroy {
 // Per-thread stripe for hot-path counters so concurrent threads do not bounce
 // one shared cache line on every bind or allocation.
 struct alignas(64) HotStatStripe {
-    std::atomic<uint64_t> allocations{0};
-    std::atomic<uint64_t> frees{0};
-    std::atomic<uint64_t> bindCalls{0};
-    std::atomic<uint64_t> bindsSubmitted{0};
-    std::atomic<uint64_t> bindsSkipped{0};
-    std::atomic<uint64_t> bindFastPath{0};
-    std::atomic<uint64_t> bindsDropped{0};
-    std::atomic<uint64_t> filterCalls{0};
+    std::atomic<uint64_t> memAllocs{0};
+    std::atomic<uint64_t> memFrees{0};
+    std::atomic<uint64_t> sparseCalls{0};
+    std::atomic<uint64_t> sparseSubmitted{0};
+    std::atomic<uint64_t> sparseSkipped{0};
+    std::atomic<uint64_t> sparseFastPath{0};
+    std::atomic<uint64_t> sparseOpsDropped{0};
+    std::atomic<uint64_t> sparseOpsIn{0};
 };
 static_assert(sizeof(HotStatStripe) == 64, "HotStatStripe must fit in one cache line");
 
@@ -157,34 +158,39 @@ struct Stats {
     }
     HotStatStripe& local() { return hot[stripeIndex()]; }
 
-    std::atomic<uint64_t> allocNonCacheable{0};
-    std::atomic<uint64_t> memoryReused{0};
-    std::atomic<VkDeviceSize> reusedBytes{0};
-    std::atomic<uint64_t> memoryQuarantined{0};
-    std::atomic<uint64_t> memoryFreedEarly{0};
-    std::atomic<VkDeviceSize> freedEarlyBytes{0};
-    std::atomic<uint64_t> evictBatches{0};
-    std::atomic<uint64_t> evictMultiBatches{0};
-    std::atomic<uint64_t> evictMaxBatch{0};
-    std::atomic<uint64_t> evictSoftDeferred{0};
-    std::atomic<uint64_t> oomRetries{0};
-    std::atomic<uint64_t> bindsCoalesced{0};
-    std::atomic<uint64_t> unbindsRetained{0};
-    std::atomic<uint64_t> releases{0};
-    std::atomic<uint64_t> releaseOps{0};
-    std::atomic<uint64_t> releaseTiles{0};
-    std::atomic<VkDeviceSize> releasedBytes{0};
-    std::atomic<uint64_t> releaseSoftDeferred{0};
-    std::atomic<uint64_t> releaseWaits{0};
-    std::atomic<uint64_t> retainedCompactions{0};
-    std::atomic<uint64_t> resourceCreates{0};
-    std::atomic<uint64_t> resourceDestroys{0};
-    std::atomic<uint64_t> resourcesResurrected{0};
-    std::atomic<uint64_t> resourcesDestroyDeferred{0};
-    std::atomic<uint64_t> trackerMissing{0};
-    std::atomic<uint64_t> trackerInvalidations{0};
-    std::atomic<VkDeviceSize> peakQuarantine{0};
-    std::atomic<VkDeviceSize> peakRetained{0};
+    // Memory pool & quarantine (mem.*)
+    std::atomic<uint64_t> memUncacheable{0};
+    std::atomic<uint64_t> memPoolHits{0};
+    std::atomic<VkDeviceSize> memPoolHitBytes{0};
+    std::atomic<uint64_t> memPooled{0};
+    std::atomic<uint64_t> memEvicted{0};
+    std::atomic<VkDeviceSize> memEvictedBytes{0};
+    std::atomic<uint64_t> memEvictBatches{0};
+    std::atomic<uint64_t> memEvictMulti{0};
+    std::atomic<uint64_t> memEvictMaxBatch{0};
+    std::atomic<uint64_t> memEvictDeferred{0};
+    std::atomic<uint64_t> memOomRetries{0};
+    std::atomic<VkDeviceSize> memPoolPeakBytes{0};
+
+    // Sparse bind filtering, coalescing & deferred unbinds (sparse.*)
+    std::atomic<uint64_t> sparseOpsCoalesced{0};
+    std::atomic<uint64_t> sparseUnbindsDeferred{0};
+    std::atomic<uint64_t> sparseRelBatches{0};
+    std::atomic<uint64_t> sparseRelOps{0};
+    std::atomic<uint64_t> sparseRelTiles{0};
+    std::atomic<VkDeviceSize> sparseRelBytes{0};
+    std::atomic<uint64_t> sparseRelDeferred{0};
+    std::atomic<uint64_t> sparseRelWaits{0};
+    std::atomic<uint64_t> sparseCompactions{0};
+    std::atomic<VkDeviceSize> sparseRetainedPeakBytes{0};
+
+    // Sparse resource cache & tracker health (res.*)
+    std::atomic<uint64_t> resCreates{0};
+    std::atomic<uint64_t> resDestroys{0};
+    std::atomic<uint64_t> resCacheHits{0};
+    std::atomic<uint64_t> resDestroyDeferred{0};
+    std::atomic<uint64_t> resTrackerMissing{0};
+    std::atomic<uint64_t> resTrackerInvalidations{0};
 };
 
 struct DeviceState : public MemRefSink {
@@ -196,7 +202,9 @@ struct DeviceState : public MemRefSink {
     PFN_vkGetDeviceProcAddr nextGDPA = nullptr;
     std::vector<QueueKind> queueFamilyKinds;
     std::vector<bool> queueFamilyCanTimestamp;
+    uint32_t deviceLocalTypeMask = 0;
     bool pageableMemoryEnabled = false;
+    bool zeroInitControlEnabled = false;
 
     // Read-mostly flags isolated from mutable locks and counters.
     alignas(64) std::atomic<bool> sparseActive{false};
@@ -204,6 +212,7 @@ struct DeviceState : public MemRefSink {
 
     // Fast-path atomic mirrors read lock-free before acquiring ds->mtx.
     alignas(64) std::atomic<VkDeviceSize> quarantineBytes{0};
+    std::atomic<uint32_t> sparseQuarantineCount{0};
     std::atomic<VkDeviceSize> retainedBytesAtomic{0};
     std::atomic<uint32_t> pendingReleaseCount{0};
     std::atomic<uint32_t> releaseBusyCount{0};

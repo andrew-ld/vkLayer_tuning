@@ -59,7 +59,7 @@ SafetySignal beginSubmitted(const QueueInfo& qi, bool isSparseBind) {
     DeviceState* ds = qi.ds;
     if (!ds || !ds->cfg.enabled) return {};
     const bool active = ds->sparseActive.load(std::memory_order_acquire) ||
-                        ds->quarantineBytes.load(std::memory_order_relaxed) > 0 ||
+                        ds->sparseQuarantineCount.load(std::memory_order_relaxed) > 0 ||
                         ds->retainedBytesAtomic.load(std::memory_order_relaxed) > 0;
     return ds->clock.beginSubmit(qi.clockSlot, active, isSparseBind);
 }
