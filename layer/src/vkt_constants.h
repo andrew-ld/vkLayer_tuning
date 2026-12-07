@@ -32,6 +32,11 @@ inline constexpr uint64_t kMaxPaceSpinUs = 5000;
 inline constexpr uint64_t kMaxPaceHeadroomUs = 20000;
 inline constexpr double kMinVrrHzBound = 1.0;
 inline constexpr double kMaxVrrHzBound = 1000.0;
+inline constexpr uint32_t kDefaultHudRefreshMs = 200;
+inline constexpr uint32_t kMinHudRefreshMs = 33;
+inline constexpr uint32_t kMaxHudRefreshMs = 2000;
+inline constexpr float kDefaultHudOpacity = 1.00f;
+inline constexpr uint32_t kDefaultHudToggleKey = 87; // F11 keycode
 
 // ------------------------------------------------------ sparse tracker & cache
 

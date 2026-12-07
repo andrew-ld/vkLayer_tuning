@@ -88,8 +88,8 @@ void formatPacerStats(const DeviceState* ds, const PacerStatsSnapshot& ps, char*
 
 // Appends one line; failures are ignored.  The frame number orders lines, so no clock is read.
 void appendStatsFile(const DeviceState* ds, uint64_t frame, const char* line) {
-    if (!ds->cfg.statsFile || !ds->cfg.statsFilePath[0]) return;
-    FILE* f = fopen(ds->cfg.statsFilePath, "a");
+    if (!ds->cfg.statsFile || ds->cfg.statsFilePath.empty()) return;
+    FILE* f = fopen(ds->cfg.statsFilePath.c_str(), "a");
     if (!f) return;
     fprintf(f, "pid=%ld vkdevice=%p frame=%llu %s\n", currentPid(),
             static_cast<const void*>(ds->device), asUll(frame), line);

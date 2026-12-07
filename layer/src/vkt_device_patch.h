@@ -1,0 +1,95 @@
+// vkt_device_patch.h -- VkDeviceCreateInfo extension and feature negotiation with RAII restore.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+#include <vulkan/vulkan.h>
+
+#include "vkt_hook.h"
+
+namespace vktuning {
+
+struct Config;
+struct LayerInstance;
+
+class DeviceCreatePatch {
+public:
+    bool pacerEligible = false;
+    bool hudEligible = false;
+    bool hicLayoutSupported = false;
+    bool timelineEnabled = false;
+    bool hostQueryResetEnabled = false;
+    bool sync2Enabled = false;
+    bool dynamicRenderingEnabled = false;
+    bool hostImageCopyEnabled = false;
+    bool pushDescriptorEnabled = false;
+    bool pageableMemoryEnabled = false;
+
+    DeviceCreatePatch() = default;
+    DeviceCreatePatch(const DeviceCreatePatch&) = delete;
+    DeviceCreatePatch& operator=(const DeviceCreatePatch&) = delete;
+    ~DeviceCreatePatch();
+
+    const VkDeviceCreateInfo* prepare(LayerInstance* li, VkPhysicalDevice phys,
+                                      uint32_t physApiVersion, const VkDeviceCreateInfo* origCi,
+                                      const Config& devCfg, bool hasSwapchainExt);
+
+private:
+    struct PatchedBool {
+        VkBool32* ptr = nullptr;
+        VkBool32 orig = VK_FALSE;
+    };
+
+    void ensureExt(const char* extName);
+    bool hasDeviceExt(LayerInstance* li, VkPhysicalDevice phys, const char* name);
+    bool hasAppOrDeviceExt(LayerInstance* li, VkPhysicalDevice phys,
+                           const VkDeviceCreateInfo* origCi, const char* name);
+    bool enableOnAppStruct(const VkBool32* field, bool supported);
+
+    template <typename FeatT> void prependFeature(FeatT& feat) {
+        prependPNext(modifiedCi_.pNext, feat);
+        modified_ = true;
+    }
+
+    template <typename QueryT>
+    bool ensureSingleFeature(PFN_vkGetPhysicalDeviceFeatures2 getFeat2, VkPhysicalDevice phys,
+                             VkStructureType sType, const QueryT* appStruct,
+                             VkBool32 QueryT::* member, QueryT& injectStorage);
+
+    template <typename QueryT, typename AggStructT>
+    bool ensureCoreFeature(PFN_vkGetPhysicalDeviceFeatures2 getFeat2, VkPhysicalDevice phys,
+                           VkStructureType sType, const AggStructT* aggStruct,
+                           VkBool32 AggStructT::* aggMember, const QueryT* indStruct,
+                           VkBool32 QueryT::* member, QueryT& injectStorage);
+
+    void patchPageableMemory(LayerInstance* li, VkPhysicalDevice phys,
+                             PFN_vkGetPhysicalDeviceFeatures2 getFeat2,
+                             const VkDeviceCreateInfo* origCi);
+    void patchPacer(PFN_vkGetPhysicalDeviceFeatures2 getFeat2, VkPhysicalDevice phys,
+                    const VkDeviceCreateInfo* origCi,
+                    const VkPhysicalDeviceVulkan12Features* appVk12Feat);
+    void patchHud(LayerInstance* li, VkPhysicalDevice phys,
+                  PFN_vkGetPhysicalDeviceFeatures2 getFeat2, const VkDeviceCreateInfo* origCi,
+                  const VkPhysicalDeviceVulkan13Features* appVk13Feat,
+                  const VkPhysicalDeviceVulkan14Features* appVk14Feat, bool hasHicExt,
+                  bool canUseHic);
+
+    VkDeviceCreateInfo modifiedCi_{};
+    ExtListBuilder exts_;
+    std::vector<VkExtensionProperties> availExts_;
+    bool availExtsLoaded_ = false;
+    bool modified_ = false;
+
+    VkPhysicalDevicePresentId2FeaturesKHR injectId2_{};
+    VkPhysicalDevicePresentWait2FeaturesKHR injectWait2_{};
+    VkPhysicalDevicePresentTimingFeaturesEXT injectTiming_{};
+    VkPhysicalDeviceTimelineSemaphoreFeatures injectTimeline_{};
+    VkPhysicalDeviceHostQueryResetFeatures injectHostQueryReset_{};
+    VkPhysicalDeviceSynchronization2Features injectSync2_{};
+    VkPhysicalDeviceDynamicRenderingFeatures injectDynRender_{};
+    VkPhysicalDeviceHostImageCopyFeatures injectHostImageCopy_{};
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT injectPageable_{};
+    std::vector<PatchedBool> patchedBools_;
+};
+
+} // namespace vktuning

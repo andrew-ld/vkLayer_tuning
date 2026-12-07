@@ -471,6 +471,28 @@ void buildPresentTimingItem(SwapchainState* sc, uint64_t nowNs, uint64_t driverI
     }
 }
 
+VkResult createSwapchainPassthrough(DeviceState* ds, LayerInstance* li,
+                                    const VkSwapchainCreateInfoKHR* pCreateInfo,
+                                    const VkAllocationCallbacks* pAllocator,
+                                    VkSwapchainKHR* pSwapchain) {
+    VkSwapchainCreateInfoKHR ci = *pCreateInfo;
+    hudPatchSwapchainUsage(ds, li, ci);
+    const VkResult r = ds->drv.CreateSwapchainKHR(ds->device, &ci, pAllocator, pSwapchain);
+    if (r == VK_SUCCESS && *pSwapchain != VK_NULL_HANDLE)
+        hudSwapchainCreate(ds, li, &ci, *pSwapchain);
+    return r;
+}
+
+VkResult submitPresentWithHud(DeviceState* ds, VkQueue queue, uint32_t queueFamily,
+                              const VkPresentInfoKHR* info) {
+    const VkSemaphore hudSem = hudCompositePresent(ds, queue, queueFamily, info);
+    if (hudSem == VK_NULL_HANDLE) return ds->drv.QueuePresentKHR(queue, info);
+    VkPresentInfoKHR patched = *info;
+    patched.waitSemaphoreCount = 1;
+    patched.pWaitSemaphores = &hudSem;
+    return ds->drv.QueuePresentKHR(queue, &patched);
+}
+
 } // namespace
 
 bool pacerPhysSupported(LayerInstance* li, VkPhysicalDevice phys) {
@@ -565,13 +587,13 @@ VkResult dCreateSwapchainKHR(DeviceState* ds, LayerInstance* li,
         return VK_ERROR_INITIALIZATION_FAILED;
 
     if (!ds->cfg.paceEnabled || !ds->pacer.caps.supported)
-        return ds->drv.CreateSwapchainKHR(ds->device, pCreateInfo, pAllocator, pSwapchain);
+        return createSwapchainPassthrough(ds, li, pCreateInfo, pAllocator, pSwapchain);
 
     if (!pacerSurfaceSupported(li, ds->phys, pCreateInfo->surface)) {
         logMsg(ds->cfg,
                "pacer: skipped on swapchain (surface lacks required VK_EXT_present_timing / "
                "present_id2 / present_wait2 support)");
-        return ds->drv.CreateSwapchainKHR(ds->device, pCreateInfo, pAllocator, pSwapchain);
+        return createSwapchainPassthrough(ds, li, pCreateInfo, pAllocator, pSwapchain);
     }
 
     VkSwapchainCreateInfoKHR ci = *pCreateInfo;
@@ -581,9 +603,11 @@ VkResult dCreateSwapchainKHR(DeviceState* ds, LayerInstance* li,
                 VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     pnextPatch.tryPatchModesToFifo(ci);
+    hudPatchSwapchainUsage(ds, li, ci);
 
     const VkResult r = ds->drv.CreateSwapchainKHR(ds->device, &ci, pAllocator, pSwapchain);
     if (r != VK_SUCCESS || *pSwapchain == VK_NULL_HANDLE) return r;
+    hudSwapchainCreate(ds, li, &ci, *pSwapchain);
 
     uint64_t localTimeDomainId = 0;
     uint64_t domCounter = 0;
@@ -640,6 +664,7 @@ VkResult dCreateSwapchainKHR(DeviceState* ds, LayerInstance* li,
 void dDestroySwapchainKHR(DeviceState* ds, VkSwapchainKHR swapchain,
                           const VkAllocationCallbacks* pAllocator) {
     if (!ds || !ds->drv.DestroySwapchainKHR) return;
+    hudSwapchainDestroy(ds, swapchain);
     if (swapchain != VK_NULL_HANDLE) {
         std::shared_ptr<SwapchainState> sc;
         {
@@ -672,15 +697,17 @@ void dDestroySwapchainKHR(DeviceState* ds, VkSwapchainKHR swapchain,
     ds->drv.DestroySwapchainKHR(ds->device, swapchain, pAllocator);
 }
 
-VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, uint32_t queueFamily,
+                          const VkPresentInfoKHR* pPresentInfo) {
     if (!ds || !ds->drv.QueuePresentKHR) return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (!pPresentInfo || pPresentInfo->swapchainCount == 0 || !ds->cfg.paceEnabled ||
-        !ds->pacer.caps.supported)
+    if (!pPresentInfo || pPresentInfo->swapchainCount == 0)
         return ds->drv.QueuePresentKHR(queue, pPresentInfo);
+    if (!ds->cfg.paceEnabled || !ds->pacer.caps.supported)
+        return submitPresentWithHud(ds, queue, queueFamily, pPresentInfo);
 
     // Skip pacing if caller passes VK_KHR_present_id (v1).
     if (findPNext<VkPresentIdKHR>(pPresentInfo->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR))
-        return ds->drv.QueuePresentKHR(queue, pPresentInfo);
+        return submitPresentWithHud(ds, queue, queueFamily, pPresentInfo);
 
     const uint32_t count = pPresentInfo->swapchainCount;
     std::shared_ptr<SwapchainState> inlineSc;
@@ -693,7 +720,7 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
     for (uint32_t i = 0; i < count; ++i) {
         scs[i] = findSwapchain(ds, pPresentInfo->pSwapchains[i]);
         // VUID-VkPresentTimingsInfoEXT-pSwapchains-12234 requires all swapchains to support timing.
-        if (!scs[i]) return ds->drv.QueuePresentKHR(queue, pPresentInfo);
+        if (!scs[i]) return submitPresentWithHud(ds, queue, queueFamily, pPresentInfo);
     }
 
     const auto* origId2 =
@@ -716,7 +743,7 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
             allVrrActive = false;
         }
     }
-    if (!allVrrActive) return ds->drv.QueuePresentKHR(queue, pPresentInfo);
+    if (!allVrrActive) return submitPresentWithHud(ds, queue, queueFamily, pPresentInfo);
 
     PresentPNextPatcher patcher;
     patcher.prepareArrays(count, origMode);
@@ -740,7 +767,7 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
             applyVrrStateLocked(ds, sc, false, nowNs);
             lk.unlock();
             cancelScheduledPresents(scs, scheduledDriverIds, i);
-            return ds->drv.QueuePresentKHR(queue, pPresentInfo);
+            return submitPresentWithHud(ds, queue, queueFamily, pPresentInfo);
         }
 
         if (origMode && patcher.modeData && patcher.modeData[i] != VK_PRESENT_MODE_FIFO_KHR) {
@@ -790,7 +817,7 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
         submitInfo = &patcher.info;
     }
 
-    const VkResult r = ds->drv.QueuePresentKHR(queue, submitInfo);
+    const VkResult r = submitPresentWithHud(ds, queue, queueFamily, submitInfo);
     if (r < 0) cancelScheduledPresents(scs, scheduledDriverIds, count);
     return r;
 }

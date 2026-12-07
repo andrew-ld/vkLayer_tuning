@@ -1,32 +1,59 @@
-// vkt_layer.cpp -- loader entry points: hooks and dispatch table.
-#include <dlfcn.h>
+// vkt_layer.cpp -- loader entry points, Vulkan hooks, and dispatch tables.
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
+#include <iterator>
 #include <memory>
 #include <vector>
 
 #include "vkt_clock.h"
 #include "vkt_device.h"
+#include "vkt_device_patch.h"
+#include "vkt_hook.h"
 #include "vkt_instance.h"
 #include "vkt_queue.h"
 #include "vkt_swapchain.h"
 #include "vkt_util.h"
 
-#define VK_LAYER_EXPORT extern "C" __attribute__((visibility("default")))
-
 namespace {
 
 using namespace vktuning;
 
+// -------------------------------------------------- device & instance setup helpers
+
+void initInstancePacerSupport(LayerInstance* owner, bool hasSurface, bool hasSurfaceCaps2) {
+    owner->pacerSupported = hasSurface && hasSurfaceCaps2 &&
+                            owner->GetPhysicalDeviceProperties != nullptr &&
+                            owner->GetPhysicalDeviceFeatures2 != nullptr &&
+                            owner->EnumerateDeviceExtensionProperties != nullptr &&
+                            owner->GetPhysicalDeviceSurfacePresentModesKHR != nullptr &&
+                            owner->GetPhysicalDeviceSurfaceCapabilities2KHR != nullptr &&
+                            owner->GetPhysicalDeviceCalibrateableTimeDomainsKHR != nullptr;
+}
+
+void queryPhysDeviceInfo(LayerInstance* li, VkPhysicalDevice phys, uint32_t* outApiVersion,
+                         PacerDeviceCaps* outPacerCaps, VkDeviceSize* outNonCoherentAtomSize) {
+    *outApiVersion = VK_API_VERSION_1_0;
+    *outNonCoherentAtomSize = 0;
+    if (!li || !li->GetPhysicalDeviceProperties) return;
+
+    VkPhysicalDeviceProperties props{};
+    li->GetPhysicalDeviceProperties(phys, &props);
+    *outApiVersion = props.apiVersion;
+    if (props.limits.timestampPeriod > 0.0f)
+        outPacerCaps->timestampPeriod = props.limits.timestampPeriod;
+    *outNonCoherentAtomSize = props.limits.nonCoherentAtomSize;
+}
+
 std::vector<QueueKind> queryQueueFamilyKinds(LayerInstance* li, VkPhysicalDevice phys,
                                              uint32_t* outTimestampBits,
+                                             std::vector<VkQueueFlags>* outFlags,
                                              std::vector<bool>* outCanTimestamp) {
     std::vector<QueueKind> kinds;
     if (outTimestampBits) *outTimestampBits = 64;
+    if (outFlags) outFlags->clear();
     if (outCanTimestamp) outCanTimestamp->clear();
     if (!li || !li->nextGIPA || phys == VK_NULL_HANDLE) return kinds;
 
@@ -41,6 +68,7 @@ std::vector<QueueKind> queryQueueFamilyKinds(LayerInstance* li, VkPhysicalDevice
     std::vector<VkQueueFamilyProperties> props(count);
     getProps(phys, &count, props.data());
     kinds.resize(count, QueueKind::Unknown);
+    if (outFlags) outFlags->assign(count, 0);
     if (outCanTimestamp) outCanTimestamp->assign(count, false);
 
     constexpr VkQueueFlags kSubmitMask = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
@@ -50,6 +78,7 @@ std::vector<QueueKind> queryQueueFamilyKinds(LayerInstance* li, VkPhysicalDevice
     uint32_t tsBits = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const VkQueueFlags f = props[i].queueFlags;
+        if (outFlags) (*outFlags)[i] = f;
         if (f & kSubmitMask)
             kinds[i] = QueueKind::Submit;
         else if (f & VK_QUEUE_SPARSE_BINDING_BIT)
@@ -68,318 +97,24 @@ QueueKind familyKind(const DeviceState* ds, uint32_t family) {
     return ds->queueFamilyKinds[family];
 }
 
-bool queryInstanceHasExt(PFN_vkEnumerateInstanceExtensionProperties fn, const char* extName) {
-    std::vector<VkExtensionProperties> avail;
-    return fn &&
-           vkEnumerate([&](uint32_t* n, VkExtensionProperties* p) { return fn(nullptr, n, p); },
-                       &avail) &&
-           hasExtProp(avail, extName);
-}
-
-bool maybeInjectSurfaceCaps2(PFN_vkGetInstanceProcAddr nextGIPA, const VkInstanceCreateInfo* origCi,
-                             VkInstanceCreateInfo* modifiedCi, std::vector<const char*>* instExts) {
-    auto nextEnum = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-        nextGIPA(nullptr, "vkEnumerateInstanceExtensionProperties"));
-    // Downstream layers (e.g. VVL) often omit loader/ICD extensions from their GIPA enumerator;
-    // also check the loader's global symbol without linking libvulkan directly.
-    auto loaderEnum = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-        dlsym(RTLD_DEFAULT, "vkEnumerateInstanceExtensionProperties"));
-    const char* ext = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
-    if (!queryInstanceHasExt(nextEnum, ext) &&
-        (loaderEnum == nextEnum || !queryInstanceHasExt(loaderEnum, ext)))
-        return false;
-
-    instExts->reserve(origCi->enabledExtensionCount + 1);
-    for (uint32_t i = 0; i < origCi->enabledExtensionCount; ++i)
-        instExts->push_back(origCi->ppEnabledExtensionNames[i]);
-    instExts->push_back(ext);
-    modifiedCi->enabledExtensionCount = static_cast<uint32_t>(instExts->size());
-    modifiedCi->ppEnabledExtensionNames = instExts->data();
-    return true;
-}
-
-void loadInstanceFns(PFN_vkGetInstanceProcAddr nextGIPA, LayerInstance* owner, bool hasSurface,
-                     bool hasSurfaceCaps2) {
-    loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceProperties",
-                   owner->GetPhysicalDeviceProperties);
-    loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceMemoryProperties",
-                   owner->GetPhysicalDeviceMemoryProperties);
-    loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceFeatures2",
-                   owner->GetPhysicalDeviceFeatures2);
-    loadInstanceFn(nextGIPA, owner->instance, "vkEnumerateDeviceExtensionProperties",
-                   owner->EnumerateDeviceExtensionProperties);
-    loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceSurfacePresentModesKHR",
-                   owner->GetPhysicalDeviceSurfacePresentModesKHR);
-    loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
-                   owner->GetPhysicalDeviceSurfaceCapabilities2KHR);
-    loadInstanceFn(nextGIPA, owner->instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR",
-                   owner->GetPhysicalDeviceCalibrateableTimeDomainsKHR);
-
-    owner->pacerSupported = hasSurface && hasSurfaceCaps2 &&
-                            owner->GetPhysicalDeviceProperties != nullptr &&
-                            owner->GetPhysicalDeviceFeatures2 != nullptr &&
-                            owner->EnumerateDeviceExtensionProperties != nullptr &&
-                            owner->GetPhysicalDeviceSurfacePresentModesKHR != nullptr &&
-                            owner->GetPhysicalDeviceSurfaceCapabilities2KHR != nullptr &&
-                            owner->GetPhysicalDeviceCalibrateableTimeDomainsKHR != nullptr;
-}
-
-struct DeviceCreatePatch {
-    VkDeviceCreateInfo modifiedCi{};
-    std::vector<const char*> devExts;
-    VkPhysicalDevicePresentId2FeaturesKHR injectId2{};
-    VkPhysicalDevicePresentWait2FeaturesKHR injectWait2{};
-    VkPhysicalDevicePresentTimingFeaturesEXT injectTiming{};
-    VkPhysicalDeviceTimelineSemaphoreFeatures injectTimeline{};
-    VkPhysicalDeviceHostQueryResetFeatures injectHostQueryReset{};
-    VkPhysicalDeviceSynchronization2Features injectSync2{};
-    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT injectPageable{};
-    bool pacerEligible = false;
-    bool hostQueryResetEnabled = false;
-    bool sync2Enabled = false;
-    bool pageableMemoryEnabled = false;
-    bool modified = false;
-
-    void ensureExt(const char* extName) {
-        if (!hasExtName(devExts.data(), static_cast<uint32_t>(devExts.size()), extName)) {
-            devExts.push_back(extName);
-            modified = true;
-        }
+void populateDeviceMemoryMasks(LayerInstance* li, VkPhysicalDevice phys, DeviceState* ds) {
+    if (!li || !li->GetPhysicalDeviceMemoryProperties) return;
+    VkPhysicalDeviceMemoryProperties memProps{};
+    li->GetPhysicalDeviceMemoryProperties(phys, &memProps);
+    uint32_t localMask = 0;
+    uint32_t hostVisMask = 0;
+    uint32_t lazyMask = 0;
+    const uint32_t count = std::min<uint32_t>(memProps.memoryTypeCount, 32u);
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkMemoryPropertyFlags pf = memProps.memoryTypes[i].propertyFlags;
+        const uint32_t bit = 1u << i;
+        if ((pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) localMask |= bit;
+        if ((pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) hostVisMask |= bit;
+        if ((pf & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) lazyMask |= bit;
     }
-
-    template <typename FeatT> void prependFeature(FeatT& feat) {
-        feat.pNext = const_cast<void*>(modifiedCi.pNext);
-        modifiedCi.pNext = &feat;
-        modified = true;
-    }
-
-    template <typename FeatT>
-    static FeatT queryPhysFeature(LayerInstance* li, VkPhysicalDevice phys, VkStructureType sType) {
-        FeatT feat{};
-        feat.sType = sType;
-        VkPhysicalDeviceFeatures2 qf2{};
-        qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        qf2.pNext = &feat;
-        li->GetPhysicalDeviceFeatures2(phys, &qf2);
-        return feat;
-    }
-
-    const VkDeviceCreateInfo* prepare(LayerInstance* li, VkPhysicalDevice phys,
-                                      const VkDeviceCreateInfo* origCi, const Config& devCfg,
-                                      bool hasSwapchainExt) {
-        modifiedCi = *origCi;
-        injectId2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
-        injectWait2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
-        injectTiming.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT;
-        injectTimeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
-        injectHostQueryReset.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
-        injectSync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
-        injectPageable.sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
-
-        devExts.reserve(origCi->enabledExtensionCount + 6);
-        for (uint32_t i = 0; i < origCi->enabledExtensionCount; ++i)
-            devExts.push_back(origCi->ppEnabledExtensionNames[i]);
-
-        const auto* appVk12Feat = findPNext<VkPhysicalDeviceVulkan12Features>(
-            origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
-        const auto* appVk13Feat = findPNext<VkPhysicalDeviceVulkan13Features>(
-            origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
-        const auto* appTlFeat = findPNext<VkPhysicalDeviceTimelineSemaphoreFeatures>(
-            origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
-        const auto* appHqrFeat = findPNext<VkPhysicalDeviceHostQueryResetFeatures>(
-            origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES);
-        const auto* appSync2Feat = findPNext<VkPhysicalDeviceSynchronization2Features>(
-            origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES);
-        const auto* appPageableFeat =
-            findPNext<VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>(
-                origCi->pNext,
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT);
-
-        // Sparse-cache device features: core Vulkan 1.2 timelineSemaphore (SafetyClock) and
-        // optional VK_EXT_pageable_device_local_memory (quarantine VRAM priority hinting).
-        if (devCfg.enabled) {
-            if (!appVk12Feat && !appTlFeat && li && li->GetPhysicalDeviceFeatures2) {
-                const auto qTl = queryPhysFeature<VkPhysicalDeviceTimelineSemaphoreFeatures>(
-                    li, phys, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
-                if (qTl.timelineSemaphore == VK_TRUE) {
-                    injectTimeline.timelineSemaphore = VK_TRUE;
-                    prependFeature(injectTimeline);
-                }
-            }
-
-            if (appPageableFeat) {
-                pageableMemoryEnabled = (appPageableFeat->pageableDeviceLocalMemory == VK_TRUE);
-            } else if (li && li->EnumerateDeviceExtensionProperties &&
-                       li->GetPhysicalDeviceFeatures2) {
-                std::vector<VkExtensionProperties> availExts;
-                if (vkEnumerate(
-                        [&](uint32_t* n, VkExtensionProperties* p) {
-                            return li->EnumerateDeviceExtensionProperties(phys, nullptr, n, p);
-                        },
-                        &availExts) &&
-                    hasExtProp(availExts, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) &&
-                    hasExtProp(availExts, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME)) {
-                    const auto qPage = queryPhysFeature<
-                        VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>(
-                        li, phys,
-                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT);
-                    if (qPage.pageableDeviceLocalMemory == VK_TRUE) {
-                        ensureExt(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
-                        ensureExt(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
-                        injectPageable.pageableDeviceLocalMemory = VK_TRUE;
-                        prependFeature(injectPageable);
-                        pageableMemoryEnabled = true;
-                    }
-                }
-            }
-        }
-
-        // Frame-pacer device features: presentation timing + core hostQueryReset + sync2.
-        if (devCfg.paceEnabled && hasSwapchainExt && pacerPhysSupported(li, phys)) {
-            const auto* appId2Feat = findPNext<VkPhysicalDevicePresentId2FeaturesKHR>(
-                origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR);
-            const auto* appWait2Feat = findPNext<VkPhysicalDevicePresentWait2FeaturesKHR>(
-                origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR);
-            const auto* appTimingFeat = findPNext<VkPhysicalDevicePresentTimingFeaturesEXT>(
-                origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT);
-
-            const bool appBlocked =
-                (appId2Feat && appId2Feat->presentId2 != VK_TRUE) ||
-                (appWait2Feat && appWait2Feat->presentWait2 != VK_TRUE) ||
-                (appTimingFeat && (appTimingFeat->presentTiming != VK_TRUE ||
-                                   appTimingFeat->presentAtAbsoluteTime != VK_TRUE));
-            if (!appBlocked) {
-                ensureExt(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
-                if (!appId2Feat) {
-                    ensureExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
-                    injectId2.presentId2 = VK_TRUE;
-                    prependFeature(injectId2);
-                }
-                if (!appWait2Feat) {
-                    ensureExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
-                    injectWait2.presentWait2 = VK_TRUE;
-                    prependFeature(injectWait2);
-                }
-                if (!appTimingFeat) {
-                    ensureExt(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
-                    injectTiming.presentTiming = VK_TRUE;
-                    injectTiming.presentAtAbsoluteTime = VK_TRUE;
-                    prependFeature(injectTiming);
-                }
-
-                if (appVk12Feat) {
-                    hostQueryResetEnabled = (appVk12Feat->hostQueryReset == VK_TRUE);
-                } else if (appHqrFeat) {
-                    hostQueryResetEnabled = (appHqrFeat->hostQueryReset == VK_TRUE);
-                } else if (li->GetPhysicalDeviceFeatures2) {
-                    const auto qHqr = queryPhysFeature<VkPhysicalDeviceHostQueryResetFeatures>(
-                        li, phys, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES);
-                    if (qHqr.hostQueryReset == VK_TRUE) {
-                        injectHostQueryReset.hostQueryReset = VK_TRUE;
-                        prependFeature(injectHostQueryReset);
-                        hostQueryResetEnabled = true;
-                    }
-                }
-
-                if (appVk13Feat) {
-                    sync2Enabled = (appVk13Feat->synchronization2 == VK_TRUE);
-                } else if (appSync2Feat) {
-                    sync2Enabled = (appSync2Feat->synchronization2 == VK_TRUE);
-                } else if (li->GetPhysicalDeviceFeatures2) {
-                    const auto qSync2 = queryPhysFeature<VkPhysicalDeviceSynchronization2Features>(
-                        li, phys, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES);
-                    if (qSync2.synchronization2 == VK_TRUE) {
-                        injectSync2.synchronization2 = VK_TRUE;
-                        prependFeature(injectSync2);
-                        sync2Enabled = true;
-                    }
-                }
-
-                pacerEligible = true;
-            }
-        }
-
-        if (!modified) return origCi;
-        modifiedCi.enabledExtensionCount = static_cast<uint32_t>(devExts.size());
-        modifiedCi.ppEnabledExtensionNames = devExts.data();
-        return &modifiedCi;
-    }
-};
-
-DriverFns loadDriverFns(PFN_vkGetDeviceProcAddr nextGDPA, VkDevice device) {
-    DriverFns fns{};
-    loadDeviceFn(nextGDPA, device, "vkAllocateMemory", fns.AllocateMemory);
-    loadDeviceFn(nextGDPA, device, "vkFreeMemory", fns.FreeMemory);
-    loadDeviceFn(nextGDPA, device, "vkMapMemory", fns.MapMemory);
-    loadDeviceFn(nextGDPA, device, "vkUnmapMemory", fns.UnmapMemory);
-    loadDeviceFn(nextGDPA, device, "vkMapMemory2", fns.MapMemory2);
-    loadDeviceFn(nextGDPA, device, "vkUnmapMemory2", fns.UnmapMemory2);
-    loadDeviceFn(nextGDPA, device, "vkMapMemory2KHR", fns.MapMemory2KHR);
-    loadDeviceFn(nextGDPA, device, "vkUnmapMemory2KHR", fns.UnmapMemory2KHR);
-    loadDeviceFn(nextGDPA, device, "vkSetDeviceMemoryPriorityEXT", fns.SetDeviceMemoryPriorityEXT);
-    loadDeviceFn(nextGDPA, device, "vkCreateImage", fns.CreateImage);
-    loadDeviceFn(nextGDPA, device, "vkDestroyImage", fns.DestroyImage);
-    loadDeviceFn(nextGDPA, device, "vkCreateBuffer", fns.CreateBuffer);
-    loadDeviceFn(nextGDPA, device, "vkDestroyBuffer", fns.DestroyBuffer);
-    loadDeviceFn(nextGDPA, device, "vkGetBufferMemoryRequirements",
-                 fns.GetBufferMemoryRequirements);
-    loadDeviceFn(nextGDPA, device, "vkGetImageMemoryRequirements", fns.GetImageMemoryRequirements);
-    loadDeviceFn(nextGDPA, device, "vkGetImageSparseMemoryRequirements",
-                 fns.GetImageSparseMemoryRequirements);
-    loadDeviceFn(nextGDPA, device, "vkQueueBindSparse", fns.QueueBindSparse);
-    loadDeviceFn(nextGDPA, device, "vkQueueSubmit", fns.QueueSubmit);
-    loadDeviceFn(nextGDPA, device, "vkQueueSubmit2", fns.QueueSubmit2);
-    loadDeviceFn(nextGDPA, device, "vkQueueSubmit2KHR", fns.QueueSubmit2KHR);
-    loadDeviceFn(nextGDPA, device, "vkQueuePresentKHR", fns.QueuePresentKHR);
-    loadDeviceFn(nextGDPA, device, "vkCreateSwapchainKHR", fns.CreateSwapchainKHR);
-    loadDeviceFn(nextGDPA, device, "vkDestroySwapchainKHR", fns.DestroySwapchainKHR);
-    loadDeviceFn(nextGDPA, device, "vkWaitForPresent2KHR", fns.WaitForPresent2KHR);
-    loadDeviceFn(nextGDPA, device, "vkSetSwapchainPresentTimingQueueSizeEXT",
-                 fns.SetSwapchainPresentTimingQueueSizeEXT);
-    loadDeviceFn(nextGDPA, device, "vkGetSwapchainTimingPropertiesEXT",
-                 fns.GetSwapchainTimingPropertiesEXT);
-    loadDeviceFn(nextGDPA, device, "vkGetSwapchainTimeDomainPropertiesEXT",
-                 fns.GetSwapchainTimeDomainPropertiesEXT);
-    loadDeviceFn(nextGDPA, device, "vkGetPastPresentationTimingEXT",
-                 fns.GetPastPresentationTimingEXT);
-    loadDeviceFn(nextGDPA, device, "vkGetCalibratedTimestampsKHR", fns.GetCalibratedTimestampsKHR);
-    loadDeviceFn(nextGDPA, device, "vkAntiLagUpdateAMD", fns.AntiLagUpdateAMD);
-    loadDeviceFn(nextGDPA, device, "vkCreateFence", fns.CreateFence);
-    loadDeviceFn(nextGDPA, device, "vkDestroyFence", fns.DestroyFence);
-    loadDeviceFn(nextGDPA, device, "vkGetFenceStatus", fns.GetFenceStatus);
-    loadDeviceFn(nextGDPA, device, "vkResetFences", fns.ResetFences);
-    loadDeviceFn(nextGDPA, device, "vkWaitForFences", fns.WaitForFences);
-    loadDeviceFn(nextGDPA, device, "vkCreateCommandPool", fns.CreateCommandPool);
-    loadDeviceFn(nextGDPA, device, "vkDestroyCommandPool", fns.DestroyCommandPool);
-    loadDeviceFn(nextGDPA, device, "vkAllocateCommandBuffers", fns.AllocateCommandBuffers);
-    loadDeviceFn(nextGDPA, device, "vkBeginCommandBuffer", fns.BeginCommandBuffer);
-    loadDeviceFn(nextGDPA, device, "vkEndCommandBuffer", fns.EndCommandBuffer);
-    loadDeviceFn(nextGDPA, device, "vkCmdWriteTimestamp2", fns.CmdWriteTimestamp2);
-    loadDeviceFn(nextGDPA, device, "vkCreateQueryPool", fns.CreateQueryPool);
-    loadDeviceFn(nextGDPA, device, "vkDestroyQueryPool", fns.DestroyQueryPool);
-    loadDeviceFn(nextGDPA, device, "vkResetQueryPool", fns.ResetQueryPool);
-    loadDeviceFn(nextGDPA, device, "vkGetQueryPoolResults", fns.GetQueryPoolResults);
-    loadDeviceFn(nextGDPA, device, "vkCreateSemaphore", fns.CreateSemaphore);
-    loadDeviceFn(nextGDPA, device, "vkDestroySemaphore", fns.DestroySemaphore);
-    loadDeviceFn(nextGDPA, device, "vkGetSemaphoreCounterValue", fns.GetSemaphoreCounterValue);
-    loadDeviceFn(nextGDPA, device, "vkDeviceWaitIdle", fns.DeviceWaitIdle);
-    loadDeviceFn(nextGDPA, device, "vkQueueWaitIdle", fns.QueueWaitIdle);
-    loadDeviceFn(nextGDPA, device, "vkDestroyDevice", fns.DestroyDevice);
-    loadDeviceFn(nextGDPA, device, "vkGetDeviceQueue", fns.GetDeviceQueue);
-    loadDeviceFn(nextGDPA, device, "vkGetDeviceQueue2", fns.GetDeviceQueue2);
-    return fns;
-}
-
-bool hasPacerAndTsDriverFns(const DriverFns& fns) {
-    return fns.CreateSwapchainKHR && fns.DestroySwapchainKHR && fns.QueuePresentKHR &&
-           fns.WaitForPresent2KHR && fns.SetSwapchainPresentTimingQueueSizeEXT &&
-           fns.GetSwapchainTimingPropertiesEXT && fns.GetSwapchainTimeDomainPropertiesEXT &&
-           fns.GetPastPresentationTimingEXT && fns.GetCalibratedTimestampsKHR &&
-           fns.CreateCommandPool && fns.DestroyCommandPool && fns.AllocateCommandBuffers &&
-           fns.BeginCommandBuffer && fns.EndCommandBuffer && fns.CmdWriteTimestamp2 &&
-           fns.CreateQueryPool && fns.DestroyQueryPool && fns.ResetQueryPool &&
-           fns.GetQueryPoolResults;
+    ds->deviceLocalTypeMask = localMask;
+    ds->hostVisibleTypeMask = hostVisMask;
+    ds->lazilyAllocatedTypeMask = lazyMask;
 }
 
 void registerCreatedQueues(const VkDeviceCreateInfo* ci, VkDevice device, DeviceState* ds,
@@ -407,23 +142,73 @@ void registerCreatedQueues(const VkDeviceCreateInfo* ci, VkDevice device, Device
     }
 }
 
-// hooks
+bool hasPacerAndTsDriverFns(const DriverFns& fns) {
+    return fns.CreateSwapchainKHR && fns.DestroySwapchainKHR && fns.QueuePresentKHR &&
+           fns.WaitForPresent2KHR && fns.SetSwapchainPresentTimingQueueSizeEXT &&
+           fns.GetSwapchainTimingPropertiesEXT && fns.GetSwapchainTimeDomainPropertiesEXT &&
+           fns.GetPastPresentationTimingEXT && fns.GetCalibratedTimestampsKHR &&
+           fns.CreateCommandPool && fns.DestroyCommandPool && fns.AllocateCommandBuffers &&
+           fns.BeginCommandBuffer && fns.EndCommandBuffer && fns.CmdWriteTimestamp2 &&
+           fns.CreateQueryPool && fns.DestroyQueryPool && fns.ResetQueryPool &&
+           fns.GetQueryPoolResults;
+}
 
-VKAPI_ATTR VkResult VKAPI_CALL hCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
-                                               const VkAllocationCallbacks* pAllocator,
-                                               VkInstance* pInstance) {
-    if (!pCreateInfo || !pInstance) return VK_ERROR_INITIALIZATION_FAILED;
-    auto* chain =
-        findLayerLinkInfo<VkLayerInstanceCreateInfo, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO>(
-            pCreateInfo->pNext);
-    if (!chain || !chain->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+void initDevicePacer(DeviceState* ds, const Config& devCfg, bool hasSwapchainExt,
+                     const DeviceCreatePatch& patch, const DriverFns& fns,
+                     PacerDeviceCaps& pacerCaps) {
+    if (!devCfg.paceEnabled) {
+        ds->pacer.caps = pacerCaps;
+        return;
+    }
 
-    PFN_vkGetInstanceProcAddr nextGIPA = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-    PFN_GetPhysicalDeviceProcAddr nextPDPA = chain->u.pLayerInfo->pfnNextGetPhysicalDeviceProcAddr;
-    if (!nextGIPA) return VK_ERROR_INITIALIZATION_FAILED;
+    const bool hasTsQueue =
+        std::any_of(ds->queueFamilyCanTimestamp.begin(), ds->queueFamilyCanTimestamp.end(),
+                    [](bool ok) { return ok; });
+    if (patch.pacerEligible && patch.hostQueryResetEnabled && patch.sync2Enabled &&
+        hasPacerAndTsDriverFns(fns) && hasTsQueue && pacerCaps.timestampBits == 64) {
+        pacerCaps.supported = true;
+        ds->pacer.gpuTracker.setEnabled(true);
+        logMsg(ds->cfg, "frame pacer active (dynamic auto VRR, 64-bit HW GPU timestamps, "
+                        "hostQueryReset, sync2)");
+    } else {
+        ds->cfg.paceEnabled = false;
+        pacerCaps.supported = false;
+        if (hasSwapchainExt) {
+            logMsg(devCfg, "frame pacer skipped: hardware or driver lacks required Vulkan 1.3 "
+                           "presentation / 64-bit timestamp features");
+        }
+    }
+    ds->pacer.caps = pacerCaps;
+}
 
-    // Advance in place so downstream layers and all application pNext structs stay intact.
-    chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
+void initDeviceHud(DeviceState* ds, LayerInstance* li, const Config& devCfg, bool hasSwapchainExt,
+                   uint32_t physApiVersion, const DeviceCreatePatch& patch) {
+    if (!devCfg.hudEnabled || !hasSwapchainExt) return;
+    if (patch.hudEligible) {
+        hudDeviceInit(ds, li);
+        return;
+    }
+    ds->cfg.hudEnabled = false;
+    logMsg(devCfg,
+           "hud skipped: requires Vulkan 1.3 + VK_EXT_host_image_copy + VK_KHR_push_descriptor "
+           "(instApi=%u.%u physApi=%u.%u hicLayout=%d tl=%d sync2=%d dynRender=%d hic=%d "
+           "pushDesc=%d)",
+           VK_API_VERSION_MAJOR(li->apiVersion), VK_API_VERSION_MINOR(li->apiVersion),
+           VK_API_VERSION_MAJOR(physApiVersion), VK_API_VERSION_MINOR(physApiVersion),
+           int(patch.hicLayoutSupported), int(patch.timelineEnabled), int(patch.sync2Enabled),
+           int(patch.dynamicRenderingEnabled), int(patch.hostImageCopyEnabled),
+           int(patch.pushDescriptorEnabled));
+}
+
+// -------------------------------------------------- instance & physical hooks
+
+VKT_VK_HOOK(VkResult)
+hCreateInstance(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator,
+                VkInstance* pInstance) {
+    PFN_vkGetInstanceProcAddr nextGIPA = nullptr;
+    PFN_GetPhysicalDeviceProcAddr nextPDPA = nullptr;
+    if (!pInstance || !advanceInstanceLayerChain(pCreateInfo, &nextGIPA, &nextPDPA))
+        return VK_ERROR_INITIALIZATION_FAILED;
 
     auto nextCreate = reinterpret_cast<PFN_vkCreateInstance>(nextGIPA(nullptr, "vkCreateInstance"));
     if (!nextCreate) return VK_ERROR_INITIALIZATION_FAILED;
@@ -437,10 +222,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateInstance(const VkInstanceCreateInfo* pCrea
                    VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 
     VkInstanceCreateInfo modifiedCi = *pCreateInfo;
-    std::vector<const char*> instExts;
+    ExtListBuilder instExts;
     const VkInstanceCreateInfo* createCi = pCreateInfo;
     if (instCfg.paceEnabled && hasSurface && !hasSurfaceCaps2 &&
-        maybeInjectSurfaceCaps2(nextGIPA, pCreateInfo, &modifiedCi, &instExts)) {
+        instanceSupportsExt(nextGIPA, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+        instExts.init(pCreateInfo->ppEnabledExtensionNames, pCreateInfo->enabledExtensionCount, 1);
+        instExts.ensure(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+        instExts.applyTo(modifiedCi);
         hasSurfaceCaps2 = true;
         createCi = &modifiedCi;
     }
@@ -453,14 +241,21 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateInstance(const VkInstanceCreateInfo* pCrea
     owner->nextGIPA = nextGIPA;
     owner->nextPDPA = nextPDPA;
     owner->cfg = instCfg;
-    loadInstanceFns(nextGIPA, owner.get(), hasSurface, hasSurfaceCaps2);
+    owner->hudInput.configure(instCfg.hudToggleKey, instCfg.log);
+    owner->apiVersion =
+        (pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->apiVersion > 0)
+            ? pCreateInfo->pApplicationInfo->apiVersion
+            : VK_API_VERSION_1_0;
+    loadInstanceDriverFns(nextGIPA, owner->instance, *owner);
+    initInstancePacerSupport(owner.get(), hasSurface, hasSurfaceCaps2);
     linkInstance(std::move(owner));
     return r;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hGetPhysicalDeviceSurfacePresentModesKHR(
-    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t* pPresentModeCount,
-    VkPresentModeKHR* pPresentModes) {
+VKT_VK_HOOK(VkResult)
+hGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
+                                         uint32_t* pPresentModeCount,
+                                         VkPresentModeKHR* pPresentModes) {
     LayerInstance* li = instanceOfPhysicalDevice(physicalDevice);
     if (!li || !li->GetPhysicalDeviceSurfacePresentModesKHR) return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -483,9 +278,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hGetPhysicalDeviceSurfacePresentModesKHR(
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hGetPhysicalDeviceSurfaceCapabilities2KHR(
-    VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR* pSurfaceInfo,
-    VkSurfaceCapabilities2KHR* pSurfaceCapabilities) {
+VKT_VK_HOOK(VkResult)
+hGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice,
+                                          const VkPhysicalDeviceSurfaceInfo2KHR* pSurfaceInfo,
+                                          VkSurfaceCapabilities2KHR* pSurfaceCapabilities) {
     LayerInstance* li = instanceOfPhysicalDevice(physicalDevice);
     if (!li || !li->GetPhysicalDeviceSurfaceCapabilities2KHR) return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -508,8 +304,30 @@ VKAPI_ATTR VkResult VKAPI_CALL hGetPhysicalDeviceSurfaceCapabilities2KHR(
     return vr;
 }
 
-VKAPI_ATTR void VKAPI_CALL hDestroyInstance(VkInstance instance,
-                                            const VkAllocationCallbacks* pAllocator) {
+VKT_VK_HOOK(VkResult)
+hCreateWaylandSurfaceKHR(VkInstance instance, const VkWaylandSurfaceCreateInfoKHR* pCreateInfo,
+                         const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface) {
+    LayerInstance* li = findInstance(instance);
+    if (!li || !li->CreateWaylandSurfaceKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = li->CreateWaylandSurfaceKHR(instance, pCreateInfo, pAllocator, pSurface);
+    if (r == VK_SUCCESS && pCreateInfo && pSurface && *pSurface != VK_NULL_HANDLE &&
+        li->cfg.hudEnabled) {
+        li->hudInput.onWaylandSurfaceCreated(*pSurface, pCreateInfo->display);
+    }
+    return r;
+}
+
+VKT_VK_HOOK(void)
+hDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
+                   const VkAllocationCallbacks* pAllocator) {
+    LayerInstance* li = findInstance(instance);
+    if (!li) return;
+    if (li->cfg.hudEnabled) li->hudInput.onSurfaceDestroyed(surface);
+    if (li->DestroySurfaceKHR) li->DestroySurfaceKHR(instance, surface, pAllocator);
+}
+
+VKT_VK_HOOK(void)
+hDestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
     std::unique_ptr<LayerInstance> owner = unlinkInstance(instance);
     if (!owner) return;
     PFN_vkGetInstanceProcAddr gipa = owner->nextGIPA;
@@ -521,24 +339,18 @@ VKAPI_ATTR void VKAPI_CALL hDestroyInstance(VkInstance instance,
     if (destroy) destroy(instance, pAllocator);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hCreateDevice(VkPhysicalDevice physicalDevice,
-                                             const VkDeviceCreateInfo* pCreateInfo,
-                                             const VkAllocationCallbacks* pAllocator,
-                                             VkDevice* pDevice) {
-    if (!pCreateInfo || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
-    auto* chain =
-        findLayerLinkInfo<VkLayerDeviceCreateInfo, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO>(
-            pCreateInfo->pNext);
-    if (!chain || !chain->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
+// -------------------------------------------------- device & queue lifecycle
+
+VKT_VK_HOOK(VkResult)
+hCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo,
+              const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
+    PFN_vkGetInstanceProcAddr nextGIPA = nullptr;
+    PFN_vkGetDeviceProcAddr nextGDPA = nullptr;
+    if (!pDevice || !advanceDeviceLayerChain(pCreateInfo, &nextGIPA, &nextGDPA))
+        return VK_ERROR_INITIALIZATION_FAILED;
 
     LayerInstance* li = instanceOfPhysicalDevice(physicalDevice);
     if (!li) return VK_ERROR_INITIALIZATION_FAILED;
-
-    PFN_vkGetInstanceProcAddr nextGIPA = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-    PFN_vkGetDeviceProcAddr nextGDPA = chain->u.pLayerInfo->pfnNextGetDeviceProcAddr;
-    if (!nextGIPA || !nextGDPA) return VK_ERROR_INITIALIZATION_FAILED;
-
-    chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
 
     auto nextCreate =
         reinterpret_cast<PFN_vkCreateDevice>(nextGIPA(li->instance, "vkCreateDevice"));
@@ -547,46 +359,26 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateDevice(VkPhysicalDevice physicalDevice,
     const Config devCfg = Config::fromEnv();
     PacerDeviceCaps pacerCaps{};
     VkDeviceSize nonCoherentAtomSize = 0;
-    if (li->GetPhysicalDeviceProperties) {
-        VkPhysicalDeviceProperties props{};
-        li->GetPhysicalDeviceProperties(physicalDevice, &props);
-        if (props.limits.timestampPeriod > 0.0f)
-            pacerCaps.timestampPeriod = props.limits.timestampPeriod;
-        nonCoherentAtomSize = props.limits.nonCoherentAtomSize;
-    }
+    uint32_t physApiVersion = VK_API_VERSION_1_0;
+    queryPhysDeviceInfo(li, physicalDevice, &physApiVersion, &pacerCaps, &nonCoherentAtomSize);
 
     const bool hasSwapchainExt =
         hasExtName(pCreateInfo->ppEnabledExtensionNames, pCreateInfo->enabledExtensionCount,
                    VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     DeviceCreatePatch createPatch;
-    const VkDeviceCreateInfo* createCi =
-        createPatch.prepare(li, physicalDevice, pCreateInfo, devCfg, hasSwapchainExt);
+    const VkDeviceCreateInfo* createCi = createPatch.prepare(li, physicalDevice, physApiVersion,
+                                                             pCreateInfo, devCfg, hasSwapchainExt);
 
     const VkResult r = nextCreate(physicalDevice, createCi, pAllocator, pDevice);
     if (r != VK_SUCCESS) return r;
 
     const DriverFns fns = loadDriverFns(nextGDPA, *pDevice);
-    DevicePtr ds = deviceCreate(li->instance, physicalDevice, *pDevice, pCreateInfo, &fns);
+    DevicePtr ds = deviceCreate(li->instance, physicalDevice, *pDevice, pCreateInfo, &fns, &devCfg);
     ds->nextGDPA = nextGDPA;
+    ds->setDeviceLoaderData = findSetDeviceLoaderData(pCreateInfo);
     ds->nonCoherentAtomSize = nonCoherentAtomSize;
-    if (li->GetPhysicalDeviceMemoryProperties) {
-        VkPhysicalDeviceMemoryProperties memProps{};
-        li->GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
-        uint32_t localMask = 0;
-        uint32_t hostVisMask = 0;
-        uint32_t lazyMask = 0;
-        const uint32_t count = std::min<uint32_t>(memProps.memoryTypeCount, 32u);
-        for (uint32_t i = 0; i < count; ++i) {
-            const VkMemoryPropertyFlags pf = memProps.memoryTypes[i].propertyFlags;
-            const uint32_t bit = 1u << i;
-            if ((pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) localMask |= bit;
-            if ((pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) hostVisMask |= bit;
-            if ((pf & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) lazyMask |= bit;
-        }
-        ds->deviceLocalTypeMask = localMask;
-        ds->hostVisibleTypeMask = hostVisMask;
-        ds->lazilyAllocatedTypeMask = lazyMask;
-    }
+    populateDeviceMemoryMasks(li, physicalDevice, ds.get());
+
     const auto* appZeroInit = findPNext<VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT>(
         pCreateInfo->pNext,
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT);
@@ -594,40 +386,20 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateDevice(VkPhysicalDevice physicalDevice,
         appZeroInit != nullptr && appZeroInit->zeroInitializeDeviceMemory == VK_TRUE;
     ds->pageableMemoryEnabled =
         createPatch.pageableMemoryEnabled && fns.SetDeviceMemoryPriorityEXT != nullptr;
-    ds->queueFamilyKinds = queryQueueFamilyKinds(li, physicalDevice, &pacerCaps.timestampBits,
-                                                 &ds->queueFamilyCanTimestamp);
-    const bool hasTsQueue =
-        std::any_of(ds->queueFamilyCanTimestamp.begin(), ds->queueFamilyCanTimestamp.end(),
-                    [](bool ok) { return ok; });
-    if (devCfg.paceEnabled) {
-        if (devCfg.paceCapIgnored)
-            logMsg(ds->cfg,
-                   "frame pacer: fixed FPS caps are unsupported; using dynamic auto pacing");
-        if (createPatch.pacerEligible && createPatch.hostQueryResetEnabled &&
-            createPatch.sync2Enabled && hasPacerAndTsDriverFns(fns) && hasTsQueue &&
-            pacerCaps.timestampBits == 64) {
-            pacerCaps.supported = true;
-            ds->pacer.gpuTracker.setEnabled(true);
-            logMsg(ds->cfg, "frame pacer active (dynamic auto VRR, 64-bit HW GPU timestamps, "
-                            "hostQueryReset, sync2)");
-        } else {
-            ds->cfg.paceEnabled = false;
-            pacerCaps.supported = false;
-            if (hasSwapchainExt) {
-                logMsg(devCfg, "frame pacer skipped: hardware or driver lacks required Vulkan 1.4 "
-                               "presentation / 64-bit timestamp features");
-            }
-        }
-    }
-    ds->pacer.caps = pacerCaps;
+    ds->queueFamilyKinds =
+        queryQueueFamilyKinds(li, physicalDevice, &pacerCaps.timestampBits, &ds->queueFamilyFlags,
+                              &ds->queueFamilyCanTimestamp);
+
+    initDevicePacer(ds.get(), devCfg, hasSwapchainExt, createPatch, fns, pacerCaps);
+    initDeviceHud(ds.get(), li, devCfg, hasSwapchainExt, physApiVersion, createPatch);
+
     DeviceState* raw = ds.get();
     addDevice(li, std::move(ds));
     registerCreatedQueues(pCreateInfo, *pDevice, raw, fns);
     return r;
 }
 
-VKAPI_ATTR void VKAPI_CALL hDestroyDevice(VkDevice device,
-                                          const VkAllocationCallbacks* pAllocator) {
+VKT_VK_HOOK(void) hDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     DevicePtr owned = takeDevice(device);
     if (!owned) return;
     PFN_vkDestroyDevice destroy = owned->drv.DestroyDevice;
@@ -636,8 +408,8 @@ VKAPI_ATTR void VKAPI_CALL hDestroyDevice(VkDevice device,
     if (destroy) destroy(device, pAllocator);
 }
 
-VKAPI_ATTR void VKAPI_CALL hGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex,
-                                           uint32_t queueIndex, VkQueue* pQueue) {
+VKT_VK_HOOK(void)
+hGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue) {
     DeviceState* ds = findDevice(device);
     if (!ds || !ds->drv.GetDeviceQueue || !pQueue) return;
     ds->drv.GetDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue);
@@ -645,8 +417,8 @@ VKAPI_ATTR void VKAPI_CALL hGetDeviceQueue(VkDevice device, uint32_t queueFamily
         registerQueue(*pQueue, ds, queueFamilyIndex, familyKind(ds, queueFamilyIndex));
 }
 
-VKAPI_ATTR void VKAPI_CALL hGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo,
-                                            VkQueue* pQueue) {
+VKT_VK_HOOK(void)
+hGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue) {
     DeviceState* ds = findDevice(device);
     if (!ds || !ds->drv.GetDeviceQueue2 || !pQueueInfo || !pQueue) return;
     ds->drv.GetDeviceQueue2(device, pQueueInfo, pQueue);
@@ -655,111 +427,92 @@ VKAPI_ATTR void VKAPI_CALL hGetDeviceQueue2(VkDevice device, const VkDeviceQueue
                       familyKind(ds, pQueueInfo->queueFamilyIndex));
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hAllocateMemory(VkDevice device,
-                                               const VkMemoryAllocateInfo* pAllocateInfo,
-                                               const VkAllocationCallbacks* pAllocator,
-                                               VkDeviceMemory* pMemory) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dAllocateMemory(ds, pAllocateInfo, pAllocator, pMemory);
-}
+// -------------------------------------------------- thin device hook wrappers
 
-VKAPI_ATTR void VKAPI_CALL hFreeMemory(VkDevice device, VkDeviceMemory memory,
-                                       const VkAllocationCallbacks* pAllocator) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return;
-    dFreeMemory(ds, memory, pAllocator);
-}
+VKT_DEVICE_HOOK_RESULT(AllocateMemory,
+                       (VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
+                        const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory),
+                       (ds, pAllocateInfo, pAllocator, pMemory))
+VKT_DEVICE_HOOK_VOID(FreeMemory,
+                     (VkDevice device, VkDeviceMemory memory,
+                      const VkAllocationCallbacks* pAllocator),
+                     (ds, memory, pAllocator))
+VKT_DEVICE_HOOK_RESULT_DRV(MapMemory,
+                           (VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
+                            VkDeviceSize size, VkMemoryMapFlags flags, void** ppData),
+                           (ds, memory, offset, size, flags, ppData))
+VKT_DEVICE_HOOK_VOID_DRV(UnmapMemory, (VkDevice device, VkDeviceMemory memory), (ds, memory))
+VKT_DEVICE_HOOK_RESULT_TO(MapMemory2, dMapMemory2,
+                          (VkDevice device, const VkMemoryMapInfo* pMemoryMapInfo, void** ppData),
+                          (ds, pMemoryMapInfo, ppData, false))
+VKT_DEVICE_HOOK_RESULT_TO(UnmapMemory2, dUnmapMemory2,
+                          (VkDevice device, const VkMemoryUnmapInfo* pMemoryUnmapInfo),
+                          (ds, pMemoryUnmapInfo, false))
+VKT_DEVICE_HOOK_RESULT_TO(MapMemory2KHR, dMapMemory2,
+                          (VkDevice device, const VkMemoryMapInfoKHR* pMemoryMapInfo,
+                           void** ppData),
+                          (ds, pMemoryMapInfo, ppData, true))
+VKT_DEVICE_HOOK_RESULT_TO(UnmapMemory2KHR, dUnmapMemory2,
+                          (VkDevice device, const VkMemoryUnmapInfoKHR* pMemoryUnmapInfo),
+                          (ds, pMemoryUnmapInfo, true))
+VKT_DEVICE_HOOK_VOID(SetDeviceMemoryPriorityEXT,
+                     (VkDevice device, VkDeviceMemory memory, float priority),
+                     (ds, memory, priority))
+VKT_DEVICE_HOOK_RESULT(CreateImage,
+                       (VkDevice device, const VkImageCreateInfo* pCreateInfo,
+                        const VkAllocationCallbacks* pAllocator, VkImage* pImage),
+                       (ds, pCreateInfo, pAllocator, pImage))
+VKT_DEVICE_HOOK_VOID(DestroyImage,
+                     (VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator),
+                     (ds, image, pAllocator))
+VKT_DEVICE_HOOK_RESULT(CreateBuffer,
+                       (VkDevice device, const VkBufferCreateInfo* pCreateInfo,
+                        const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer),
+                       (ds, pCreateInfo, pAllocator, pBuffer))
+VKT_DEVICE_HOOK_VOID(DestroyBuffer,
+                     (VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* pAllocator),
+                     (ds, buffer, pAllocator))
+VKT_DEVICE_HOOK_RESULT_TO(CreateSwapchainKHR, dCreateSwapchainKHR,
+                          (VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
+                           const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain),
+                          (ds, findInstance(ds->instance), pCreateInfo, pAllocator, pSwapchain))
+VKT_DEVICE_HOOK_VOID(DestroySwapchainKHR,
+                     (VkDevice device, VkSwapchainKHR swapchain,
+                      const VkAllocationCallbacks* pAllocator),
+                     (ds, swapchain, pAllocator))
+VKT_DEVICE_HOOK_RESULT(WaitForPresent2KHR,
+                       (VkDevice device, VkSwapchainKHR swapchain,
+                        const VkPresentWait2InfoKHR* pPresentWait2Info),
+                       (ds, swapchain, pPresentWait2Info))
+VKT_DEVICE_HOOK_RESULT(SetSwapchainPresentTimingQueueSizeEXT,
+                       (VkDevice device, VkSwapchainKHR swapchain, uint32_t size),
+                       (ds, swapchain, size))
+VKT_DEVICE_HOOK_RESULT(GetSwapchainTimingPropertiesEXT,
+                       (VkDevice device, VkSwapchainKHR swapchain,
+                        VkSwapchainTimingPropertiesEXT* pSwapchainTimingProperties,
+                        uint64_t* pSwapchainTimingPropertiesCounter),
+                       (ds, swapchain, pSwapchainTimingProperties,
+                        pSwapchainTimingPropertiesCounter))
+VKT_DEVICE_HOOK_RESULT(GetPastPresentationTimingEXT,
+                       (VkDevice device,
+                        const VkPastPresentationTimingInfoEXT* pPastPresentationTimingInfo,
+                        VkPastPresentationTimingPropertiesEXT* pPastPresentationTimingProperties),
+                       (ds, pPastPresentationTimingInfo, pPastPresentationTimingProperties))
+VKT_DEVICE_HOOK_VOID(AntiLagUpdateAMD, (VkDevice device, const VkAntiLagDataAMD* pData),
+                     (ds, pData))
 
-VKAPI_ATTR VkResult VKAPI_CALL hMapMemory(VkDevice device, VkDeviceMemory memory,
-                                          VkDeviceSize offset, VkDeviceSize size,
-                                          VkMemoryMapFlags flags, void** ppData) {
-    DeviceState* ds = findDevice(device);
-    if (!ds || !ds->drv.MapMemory) return VK_ERROR_INITIALIZATION_FAILED;
-    return dMapMemory(ds, memory, offset, size, flags, ppData);
-}
+// -------------------------------------------------- queue & sync hooks
 
-VKAPI_ATTR void VKAPI_CALL hUnmapMemory(VkDevice device, VkDeviceMemory memory) {
-    DeviceState* ds = findDevice(device);
-    if (!ds || !ds->drv.UnmapMemory) return;
-    dUnmapMemory(ds, memory);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hMapMemory2(VkDevice device, const VkMemoryMapInfo* pMemoryMapInfo,
-                                           void** ppData) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dMapMemory2(ds, pMemoryMapInfo, ppData, false);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hUnmapMemory2(VkDevice device,
-                                             const VkMemoryUnmapInfo* pMemoryUnmapInfo) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dUnmapMemory2(ds, pMemoryUnmapInfo, false);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hMapMemory2KHR(VkDevice device,
-                                              const VkMemoryMapInfoKHR* pMemoryMapInfo,
-                                              void** ppData) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dMapMemory2(ds, pMemoryMapInfo, ppData, true);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hUnmapMemory2KHR(VkDevice device,
-                                                const VkMemoryUnmapInfoKHR* pMemoryUnmapInfo) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dUnmapMemory2(ds, pMemoryUnmapInfo, true);
-}
-
-VKAPI_ATTR void VKAPI_CALL hSetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory,
-                                                       float priority) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return;
-    dSetDeviceMemoryPriorityEXT(ds, memory, priority);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
-                                            const VkAllocationCallbacks* pAllocator,
-                                            VkImage* pImage) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dCreateImage(ds, pCreateInfo, pAllocator, pImage);
-}
-
-VKAPI_ATTR void VKAPI_CALL hDestroyImage(VkDevice device, VkImage image,
-                                         const VkAllocationCallbacks* pAllocator) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return;
-    dDestroyImage(ds, image, pAllocator);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
-                                             const VkAllocationCallbacks* pAllocator,
-                                             VkBuffer* pBuffer) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dCreateBuffer(ds, pCreateInfo, pAllocator, pBuffer);
-}
-
-VKAPI_ATTR void VKAPI_CALL hDestroyBuffer(VkDevice device, VkBuffer buffer,
-                                          const VkAllocationCallbacks* pAllocator) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return;
-    dDestroyBuffer(ds, buffer, pAllocator);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hQueueBindSparse(VkQueue queue, uint32_t bindInfoCount,
-                                                const VkBindSparseInfo* pBindInfo, VkFence fence) {
+VKT_VK_HOOK(VkResult)
+hQueueBindSparse(VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo,
+                 VkFence fence) {
     QueueInfo qi;
     if (!findQueue(queue, &qi)) return VK_ERROR_INITIALIZATION_FAILED;
     return dQueueBindSparse(qi.ds, queue, qi.clockSlot, bindInfoCount, pBindInfo, fence);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hQueueSubmit(VkQueue queue, uint32_t submitCount,
-                                            const VkSubmitInfo* pSubmits, VkFence fence) {
+VKT_VK_HOOK(VkResult)
+hQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
     QueueInfo qi;
     if (!findQueue(queue, &qi)) return VK_ERROR_INITIALIZATION_FAILED;
     if (!qi.ds->drv.QueueSubmit) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -771,9 +524,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hQueueSubmit(VkQueue queue, uint32_t submitCount,
     return r;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL submit2Common(VkQueue queue, uint32_t submitCount,
-                                             const VkSubmitInfo2* pSubmits, VkFence fence,
-                                             bool preferKHR) {
+VkResult submit2Common(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits,
+                       VkFence fence, bool preferKHR) {
     QueueInfo qi;
     if (!findQueue(queue, &qi)) return VK_ERROR_INITIALIZATION_FAILED;
     PFN_vkQueueSubmit2 fn =
@@ -787,17 +539,18 @@ VKAPI_ATTR VkResult VKAPI_CALL submit2Common(VkQueue queue, uint32_t submitCount
     return r;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hQueueSubmit2(VkQueue queue, uint32_t submitCount,
-                                             const VkSubmitInfo2* pSubmits, VkFence fence) {
+VKT_VK_HOOK(VkResult)
+hQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
     return submit2Common(queue, submitCount, pSubmits, fence, false);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hQueueSubmit2KHR(VkQueue queue, uint32_t submitCount,
-                                                const VkSubmitInfo2* pSubmits, VkFence fence) {
+VKT_VK_HOOK(VkResult)
+hQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits,
+                 VkFence fence) {
     return submit2Common(queue, submitCount, pSubmits, fence, true);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hDeviceWaitIdle(VkDevice device) {
+VKT_VK_HOOK(VkResult) hDeviceWaitIdle(VkDevice device) {
     DeviceState* ds = findDevice(device);
     if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
     if (!ds->drv.DeviceWaitIdle) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -806,7 +559,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hDeviceWaitIdle(VkDevice device) {
     return r;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hQueueWaitIdle(VkQueue queue) {
+VKT_VK_HOOK(VkResult) hQueueWaitIdle(VkQueue queue) {
     QueueInfo qi;
     if (!findQueue(queue, &qi)) return VK_ERROR_INITIALIZATION_FAILED;
     if (!qi.ds->drv.QueueWaitIdle) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -815,69 +568,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hQueueWaitIdle(VkQueue queue) {
     return r;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL hCreateSwapchainKHR(VkDevice device,
-                                                   const VkSwapchainCreateInfoKHR* pCreateInfo,
-                                                   const VkAllocationCallbacks* pAllocator,
-                                                   VkSwapchainKHR* pSwapchain) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dCreateSwapchainKHR(ds, findInstance(ds->instance), pCreateInfo, pAllocator, pSwapchain);
-}
-
-VKAPI_ATTR void VKAPI_CALL hDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
-                                                const VkAllocationCallbacks* pAllocator) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return;
-    dDestroySwapchainKHR(ds, swapchain, pAllocator);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain,
-                                                   const VkPresentWait2InfoKHR* pPresentWait2Info) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dWaitForPresent2KHR(ds, swapchain, pPresentWait2Info);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hSetSwapchainPresentTimingQueueSizeEXT(VkDevice device,
-                                                                      VkSwapchainKHR swapchain,
-                                                                      uint32_t size) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dSetSwapchainPresentTimingQueueSizeEXT(ds, swapchain, size);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hGetSwapchainTimingPropertiesEXT(VkDevice device, VkSwapchainKHR swapchain,
-                                 VkSwapchainTimingPropertiesEXT* pSwapchainTimingProperties,
-                                 uint64_t* pSwapchainTimingPropertiesCounter) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dGetSwapchainTimingPropertiesEXT(ds, swapchain, pSwapchainTimingProperties,
-                                            pSwapchainTimingPropertiesCounter);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hGetPastPresentationTimingEXT(
-    VkDevice device, const VkPastPresentationTimingInfoEXT* pPastPresentationTimingInfo,
-    VkPastPresentationTimingPropertiesEXT* pPastPresentationTimingProperties) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
-    return dGetPastPresentationTimingEXT(ds, pPastPresentationTimingInfo,
-                                         pPastPresentationTimingProperties);
-}
-
-VKAPI_ATTR void VKAPI_CALL hAntiLagUpdateAMD(VkDevice device, const VkAntiLagDataAMD* pData) {
-    DeviceState* ds = findDevice(device);
-    if (!ds) return;
-    dAntiLagUpdateAMD(ds, pData);
-}
-
 // Presents are the frame boundary for the statistics line and frame pacer.
-VKAPI_ATTR VkResult VKAPI_CALL hQueuePresentKHR(VkQueue queue,
-                                                const VkPresentInfoKHR* pPresentInfo) {
+VKT_VK_HOOK(VkResult) hQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     QueueInfo qi;
     if (!findQueue(queue, &qi)) return VK_ERROR_INITIALIZATION_FAILED;
     if (!qi.ds->drv.QueuePresentKHR) return VK_ERROR_FEATURE_NOT_PRESENT;
-    const VkResult r = dQueuePresentKHR(qi.ds, queue, pPresentInfo);
+    const VkResult r = dQueuePresentKHR(qi.ds, queue, qi.family, pPresentInfo);
     if (qi.ds->cfg.enabled || qi.ds->cfg.paceEnabled) {
         const uint64_t every = qi.ds->cfg.statsEveryFrames;
         const uint64_t frame = qi.ds->frames.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -886,161 +582,113 @@ VKAPI_ATTR VkResult VKAPI_CALL hQueuePresentKHR(VkQueue queue,
     return r;
 }
 
-// proc addresses
+// -------------------------------------------------- declarative hook tables
 
 PFN_vkVoidFunction VKAPI_CALL layerGIPA(VkInstance instance, const char* pName);
 PFN_vkVoidFunction VKAPI_CALL layerGDPA(VkDevice device, const char* pName);
+PFN_vkVoidFunction VKAPI_CALL layerPDPA(VkInstance instance, const char* pName);
 
-struct ProcHookEntry {
-    const char* name = nullptr;
-    PFN_vkVoidFunction fn = nullptr;
-};
+#define VKT_CORE_DEVICE_HOOKS(X)                                                                   \
+    X(DestroyDevice)                                                                               \
+    X(GetDeviceQueue)                                                                              \
+    X(AllocateMemory)                                                                              \
+    X(FreeMemory)                                                                                  \
+    X(MapMemory)                                                                                   \
+    X(UnmapMemory)                                                                                 \
+    X(CreateImage)                                                                                 \
+    X(DestroyImage)                                                                                \
+    X(CreateBuffer)                                                                                \
+    X(DestroyBuffer)                                                                               \
+    X(QueueBindSparse)                                                                             \
+    X(QueueSubmit)                                                                                 \
+    X(DeviceWaitIdle)                                                                              \
+    X(QueueWaitIdle)
 
-PFN_vkVoidFunction lookupHookTable(const ProcHookEntry* table, size_t count, const char* pName) {
-    for (size_t i = 0; i < count; ++i) {
-        if (std::strcmp(pName, table[i].name) == 0) return table[i].fn;
-    }
-    return nullptr;
-}
+#define VKT_OPT_DEVICE_HOOKS(X)                                                                    \
+    X(GetDeviceQueue2)                                                                             \
+    X(QueueSubmit2)                                                                                \
+    X(QueueSubmit2KHR)                                                                             \
+    X(QueuePresentKHR)                                                                             \
+    X(CreateSwapchainKHR)                                                                          \
+    X(DestroySwapchainKHR)                                                                         \
+    X(WaitForPresent2KHR)                                                                          \
+    X(SetSwapchainPresentTimingQueueSizeEXT)                                                       \
+    X(GetSwapchainTimingPropertiesEXT)                                                             \
+    X(GetPastPresentationTimingEXT)                                                                \
+    X(AntiLagUpdateAMD)                                                                            \
+    X(MapMemory2)                                                                                  \
+    X(UnmapMemory2)                                                                                \
+    X(MapMemory2KHR)                                                                               \
+    X(UnmapMemory2KHR)                                                                             \
+    X(SetDeviceMemoryPriorityEXT)
 
-PFN_vkVoidFunction lookupCoreDeviceHook(const char* pName) {
-    static const ProcHookEntry kCoreHooks[] = {
-        {"vkGetDeviceProcAddr", reinterpret_cast<PFN_vkVoidFunction>(layerGDPA)},
-        {"vkDestroyDevice", reinterpret_cast<PFN_vkVoidFunction>(hDestroyDevice)},
-        {"vkGetDeviceQueue", reinterpret_cast<PFN_vkVoidFunction>(hGetDeviceQueue)},
-        {"vkAllocateMemory", reinterpret_cast<PFN_vkVoidFunction>(hAllocateMemory)},
-        {"vkFreeMemory", reinterpret_cast<PFN_vkVoidFunction>(hFreeMemory)},
-        {"vkMapMemory", reinterpret_cast<PFN_vkVoidFunction>(hMapMemory)},
-        {"vkUnmapMemory", reinterpret_cast<PFN_vkVoidFunction>(hUnmapMemory)},
-        {"vkCreateImage", reinterpret_cast<PFN_vkVoidFunction>(hCreateImage)},
-        {"vkDestroyImage", reinterpret_cast<PFN_vkVoidFunction>(hDestroyImage)},
-        {"vkCreateBuffer", reinterpret_cast<PFN_vkVoidFunction>(hCreateBuffer)},
-        {"vkDestroyBuffer", reinterpret_cast<PFN_vkVoidFunction>(hDestroyBuffer)},
-        {"vkQueueBindSparse", reinterpret_cast<PFN_vkVoidFunction>(hQueueBindSparse)},
-        {"vkQueueSubmit", reinterpret_cast<PFN_vkVoidFunction>(hQueueSubmit)},
-        {"vkDeviceWaitIdle", reinterpret_cast<PFN_vkVoidFunction>(hDeviceWaitIdle)},
-        {"vkQueueWaitIdle", reinterpret_cast<PFN_vkVoidFunction>(hQueueWaitIdle)},
+#define VKT_PHYS_DEVICE_HOOKS(X)                                                                   \
+    X(GetPhysicalDeviceSurfacePresentModesKHR)                                                     \
+    X(GetPhysicalDeviceSurfaceCapabilities2KHR)
+
+#define VKT_CORE_ENTRY(Name) VKT_HOOK_ENTRY(Name),
+#define VKT_OPT_ENTRY(Name) VKT_OPT_HOOK_ENTRY(DriverFns, Name),
+
+const LayerDispatchTables<DriverFns>& dispatchTables() {
+    static const ProcHookEntry kInstanceHooks[] = {
+        VKT_PROC_ENTRY("vkGetDeviceProcAddr", layerGDPA),
+        VKT_PROC_ENTRY("vkGetPhysicalDeviceProcAddr", layerPDPA),
+        VKT_HOOK_ENTRY(DestroyInstance),
+        VKT_HOOK_ENTRY(CreateDevice),
     };
-    return lookupHookTable(kCoreHooks, std::size(kCoreHooks), pName);
+    static const ProcHookEntry kOptInstanceHooks[] = {
+        VKT_HOOK_ENTRY(CreateWaylandSurfaceKHR),
+        VKT_HOOK_ENTRY(DestroySurfaceKHR),
+    };
+    static const ProcHookEntry kPhysHooks[] = {VKT_PHYS_DEVICE_HOOKS(VKT_CORE_ENTRY)};
+    static const ProcHookEntry kCoreDeviceHooks[] = {
+        VKT_PROC_ENTRY("vkGetDeviceProcAddr", layerGDPA), VKT_CORE_DEVICE_HOOKS(VKT_CORE_ENTRY)};
+    static const OptHookEntry<DriverFns> kOptDeviceHooks[] = {VKT_OPT_DEVICE_HOOKS(VKT_OPT_ENTRY)};
+
+    static const LayerDispatchTables<DriverFns> kTables = {
+        layerGIPA,         hCreateInstance,
+        kInstanceHooks,    std::size(kInstanceHooks),
+        kOptInstanceHooks, std::size(kOptInstanceHooks),
+        kPhysHooks,        std::size(kPhysHooks),
+        kCoreDeviceHooks,  std::size(kCoreDeviceHooks),
+        kOptDeviceHooks,   std::size(kOptDeviceHooks),
+    };
+    return kTables;
 }
 
-bool matchOptDeviceHook(const char* pName, DeviceState* ds, VkDevice device,
-                        PFN_vkVoidFunction* out) {
-    auto matchOpt = [&](const char* target, auto DriverFns::* member, auto hook) {
-        if (std::strcmp(pName, target) != 0) return false;
-        *out = (device != VK_NULL_HANDLE && (!ds || !(ds->drv.*member)))
-                   ? nullptr
-                   : reinterpret_cast<PFN_vkVoidFunction>(hook);
-        return true;
-    };
-    return matchOpt("vkGetDeviceQueue2", &DriverFns::GetDeviceQueue2, hGetDeviceQueue2) ||
-           matchOpt("vkQueueSubmit2", &DriverFns::QueueSubmit2, hQueueSubmit2) ||
-           matchOpt("vkQueueSubmit2KHR", &DriverFns::QueueSubmit2KHR, hQueueSubmit2KHR) ||
-           matchOpt("vkQueuePresentKHR", &DriverFns::QueuePresentKHR, hQueuePresentKHR) ||
-           matchOpt("vkCreateSwapchainKHR", &DriverFns::CreateSwapchainKHR, hCreateSwapchainKHR) ||
-           matchOpt("vkDestroySwapchainKHR", &DriverFns::DestroySwapchainKHR,
-                    hDestroySwapchainKHR) ||
-           matchOpt("vkWaitForPresent2KHR", &DriverFns::WaitForPresent2KHR, hWaitForPresent2KHR) ||
-           matchOpt("vkSetSwapchainPresentTimingQueueSizeEXT",
-                    &DriverFns::SetSwapchainPresentTimingQueueSizeEXT,
-                    hSetSwapchainPresentTimingQueueSizeEXT) ||
-           matchOpt("vkGetSwapchainTimingPropertiesEXT",
-                    &DriverFns::GetSwapchainTimingPropertiesEXT,
-                    hGetSwapchainTimingPropertiesEXT) ||
-           matchOpt("vkGetPastPresentationTimingEXT", &DriverFns::GetPastPresentationTimingEXT,
-                    hGetPastPresentationTimingEXT) ||
-           matchOpt("vkAntiLagUpdateAMD", &DriverFns::AntiLagUpdateAMD, hAntiLagUpdateAMD) ||
-           matchOpt("vkMapMemory2", &DriverFns::MapMemory2, hMapMemory2) ||
-           matchOpt("vkUnmapMemory2", &DriverFns::UnmapMemory2, hUnmapMemory2) ||
-           matchOpt("vkMapMemory2KHR", &DriverFns::MapMemory2KHR, hMapMemory2KHR) ||
-           matchOpt("vkUnmapMemory2KHR", &DriverFns::UnmapMemory2KHR, hUnmapMemory2KHR) ||
-           matchOpt("vkSetDeviceMemoryPriorityEXT", &DriverFns::SetDeviceMemoryPriorityEXT,
-                    hSetDeviceMemoryPriorityEXT);
-}
-
-PFN_vkVoidFunction matchPhysicalDeviceHook(const char* pName) {
-    static const ProcHookEntry kPhysHooks[] = {
-        {"vkGetPhysicalDeviceSurfacePresentModesKHR",
-         reinterpret_cast<PFN_vkVoidFunction>(hGetPhysicalDeviceSurfacePresentModesKHR)},
-        {"vkGetPhysicalDeviceSurfaceCapabilities2KHR",
-         reinterpret_cast<PFN_vkVoidFunction>(hGetPhysicalDeviceSurfaceCapabilities2KHR)},
-    };
-    return lookupHookTable(kPhysHooks, std::size(kPhysHooks), pName);
-}
+#undef VKT_CORE_ENTRY
+#undef VKT_OPT_ENTRY
+#undef VKT_CORE_DEVICE_HOOKS
+#undef VKT_OPT_DEVICE_HOOKS
+#undef VKT_PHYS_DEVICE_HOOKS
 
 PFN_vkVoidFunction VKAPI_CALL layerPDPA(VkInstance instance, const char* pName) {
-    if (!pName) return nullptr;
-    PFN_GetPhysicalDeviceProcAddr pdpa = nextPDPAFor(instance);
-    if (!pdpa) return nullptr;
-    PFN_vkVoidFunction next = pdpa(instance, pName);
-    if (!next) return nullptr;
-    if (PFN_vkVoidFunction hook = matchPhysicalDeviceHook(pName)) return hook;
-    return next;
+    return resolveLayerPDPA(dispatchTables(), instance, pName, nextPDPAFor(instance));
 }
 
 PFN_vkVoidFunction VKAPI_CALL layerGIPA(VkInstance instance, const char* pName) {
-    if (!pName) return nullptr;
-    if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0)
-        return reinterpret_cast<PFN_vkVoidFunction>(layerGIPA);
-    if (std::strcmp(pName, "vkCreateInstance") == 0)
-        return reinterpret_cast<PFN_vkVoidFunction>(hCreateInstance);
-    if (instance == VK_NULL_HANDLE) return nullptr;
-
-    static const ProcHookEntry kInstanceHooks[] = {
-        {"vkGetDeviceProcAddr", reinterpret_cast<PFN_vkVoidFunction>(layerGDPA)},
-        {"vkGetPhysicalDeviceProcAddr", reinterpret_cast<PFN_vkVoidFunction>(layerPDPA)},
-        {"vkDestroyInstance", reinterpret_cast<PFN_vkVoidFunction>(hDestroyInstance)},
-        {"vkCreateDevice", reinterpret_cast<PFN_vkVoidFunction>(hCreateDevice)},
-    };
-    if (PFN_vkVoidFunction inst = lookupHookTable(kInstanceHooks, std::size(kInstanceHooks), pName))
-        return inst;
-    if (PFN_vkVoidFunction core = lookupCoreDeviceHook(pName)) return core;
-
-    PFN_vkGetInstanceProcAddr gipa = nextGIPAFor(instance);
-    if (!gipa) return nullptr;
-
-    if (PFN_vkVoidFunction pdHook = matchPhysicalDeviceHook(pName))
-        return gipa(instance, pName) ? pdHook : nullptr;
-
-    // Only advertise optional/extension device hooks when the downstream chain exposes them.
-    PFN_vkVoidFunction opt = nullptr;
-    if (matchOptDeviceHook(pName, nullptr, VK_NULL_HANDLE, &opt))
-        return gipa(instance, pName) ? opt : nullptr;
-
-    return gipa(instance, pName);
+    return resolveLayerGIPA(dispatchTables(), instance, pName, nextGIPAFor(instance));
 }
 
 PFN_vkVoidFunction VKAPI_CALL layerGDPA(VkDevice device, const char* pName) {
-    if (!pName) return nullptr;
-    if (PFN_vkVoidFunction core = lookupCoreDeviceHook(pName)) return core;
-
     DeviceState* ds = device != VK_NULL_HANDLE ? findDevice(device) : nullptr;
-    PFN_vkVoidFunction opt = nullptr;
-    if (matchOptDeviceHook(pName, ds, device, &opt)) return opt;
-
-    if (!ds || !ds->nextGDPA) return nullptr;
-    return ds->nextGDPA(device, pName);
+    return resolveLayerGDPA(dispatchTables(), device, pName, ds ? &ds->drv : nullptr,
+                            ds ? ds->nextGDPA : nullptr);
 }
 
 } // namespace
 
-VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
-vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVersionStruct) {
-    if (!pVersionStruct || pVersionStruct->loaderLayerInterfaceVersion < 2)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    pVersionStruct->loaderLayerInterfaceVersion = 2;
-    pVersionStruct->pfnGetInstanceProcAddr = layerGIPA;
-    pVersionStruct->pfnGetDeviceProcAddr = layerGDPA;
-    pVersionStruct->pfnGetPhysicalDeviceProcAddr = layerPDPA;
-    return VK_SUCCESS;
+VKT_LAYER_EXPORT VKT_VK_HOOK(VkResult)
+    vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVersionStruct) {
+    return vktuning::negotiateLayerInterface(pVersionStruct, layerGIPA, layerGDPA, layerPDPA);
 }
 
-VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance,
-                                                                               const char* pName) {
+VKT_LAYER_EXPORT VKT_VK_HOOK(PFN_vkVoidFunction)
+    vkGetInstanceProcAddr(VkInstance instance, const char* pName) {
     return layerGIPA(instance, pName);
 }
 
-VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device,
-                                                                             const char* pName) {
+VKT_LAYER_EXPORT VKT_VK_HOOK(PFN_vkVoidFunction)
+    vkGetDeviceProcAddr(VkDevice device, const char* pName) {
     return layerGDPA(device, pName);
 }

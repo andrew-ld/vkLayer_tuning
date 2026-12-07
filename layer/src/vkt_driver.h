@@ -3,62 +3,100 @@
 
 #include <vulkan/vulkan.h>
 
+#include "vkt_hook.h"
+
+// Single source of truth for all downstream VkDevice entry points resolved via nextGDPA.
+// X(Name) loads "vk<Name>"; X_FB(Name, Fallback) loads "vk<Name>" and falls back to
+// "vk<Fallback>" when null (e.g. Vulkan 1.3 EXT/KHR entry points promoted to core 1.4).
+#define VKT_DEVICE_DRIVER_FNS(X, X_FB)                                                             \
+    X(AllocateMemory)                                                                              \
+    X(FreeMemory)                                                                                  \
+    X(MapMemory)                                                                                   \
+    X(UnmapMemory)                                                                                 \
+    X(MapMemory2)                                                                                  \
+    X(UnmapMemory2)                                                                                \
+    X(MapMemory2KHR)                                                                               \
+    X(UnmapMemory2KHR)                                                                             \
+    X(SetDeviceMemoryPriorityEXT)                                                                  \
+    X(CreateImage)                                                                                 \
+    X(DestroyImage)                                                                                \
+    X(CreateBuffer)                                                                                \
+    X(DestroyBuffer)                                                                               \
+    X(GetBufferMemoryRequirements)                                                                 \
+    X(GetImageMemoryRequirements)                                                                  \
+    X(GetImageSparseMemoryRequirements)                                                            \
+    X(QueueBindSparse)                                                                             \
+    X(QueueSubmit)                                                                                 \
+    X(QueueSubmit2)                                                                                \
+    X(QueueSubmit2KHR)                                                                             \
+    X(QueuePresentKHR)                                                                             \
+    X(CreateSwapchainKHR)                                                                          \
+    X(DestroySwapchainKHR)                                                                         \
+    X(GetSwapchainImagesKHR)                                                                       \
+    X(WaitForPresent2KHR)                                                                          \
+    X(SetSwapchainPresentTimingQueueSizeEXT)                                                       \
+    X(GetSwapchainTimingPropertiesEXT)                                                             \
+    X(GetSwapchainTimeDomainPropertiesEXT)                                                         \
+    X(GetPastPresentationTimingEXT)                                                                \
+    X(GetCalibratedTimestampsKHR)                                                                  \
+    X(AntiLagUpdateAMD)                                                                            \
+    X(BindImageMemory)                                                                             \
+    X(CreateImageView)                                                                             \
+    X(DestroyImageView)                                                                            \
+    X(CreateShaderModule)                                                                          \
+    X(DestroyShaderModule)                                                                         \
+    X(CreateDescriptorSetLayout)                                                                   \
+    X(DestroyDescriptorSetLayout)                                                                  \
+    X(CreatePipelineLayout)                                                                        \
+    X(DestroyPipelineLayout)                                                                       \
+    X(CreateGraphicsPipelines)                                                                     \
+    X(DestroyPipeline)                                                                             \
+    X_FB(CopyMemoryToImageEXT, CopyMemoryToImage)                                                  \
+    X_FB(TransitionImageLayoutEXT, TransitionImageLayout)                                          \
+    X(CreateFence)                                                                                 \
+    X(DestroyFence)                                                                                \
+    X(GetFenceStatus)                                                                              \
+    X(ResetFences)                                                                                 \
+    X(WaitForFences)                                                                               \
+    X(CreateCommandPool)                                                                           \
+    X(DestroyCommandPool)                                                                          \
+    X(AllocateCommandBuffers)                                                                      \
+    X(BeginCommandBuffer)                                                                          \
+    X(EndCommandBuffer)                                                                            \
+    X(CmdPipelineBarrier2)                                                                         \
+    X(CmdBeginRendering)                                                                           \
+    X(CmdEndRendering)                                                                             \
+    X(CmdBindPipeline)                                                                             \
+    X_FB(CmdPushDescriptorSetKHR, CmdPushDescriptorSet)                                            \
+    X(CmdPushConstants)                                                                            \
+    X(CmdSetViewport)                                                                              \
+    X(CmdSetScissor)                                                                               \
+    X(CmdDraw)                                                                                     \
+    X(CmdWriteTimestamp2)                                                                          \
+    X(CreateQueryPool)                                                                             \
+    X(DestroyQueryPool)                                                                            \
+    X(ResetQueryPool)                                                                              \
+    X(GetQueryPoolResults)                                                                         \
+    X(CreateSemaphore)                                                                             \
+    X(DestroySemaphore)                                                                            \
+    X(GetSemaphoreCounterValue)                                                                    \
+    X(WaitSemaphores)                                                                              \
+    X(DeviceWaitIdle)                                                                              \
+    X(QueueWaitIdle)                                                                               \
+    X(DestroyDevice)                                                                               \
+    X(GetDeviceQueue)                                                                              \
+    X(GetDeviceQueue2)
+
 namespace vktuning {
 
 struct DriverFns {
-    PFN_vkAllocateMemory AllocateMemory = nullptr;
-    PFN_vkFreeMemory FreeMemory = nullptr;
-    PFN_vkMapMemory MapMemory = nullptr;
-    PFN_vkUnmapMemory UnmapMemory = nullptr;
-    PFN_vkMapMemory2 MapMemory2 = nullptr;
-    PFN_vkUnmapMemory2 UnmapMemory2 = nullptr;
-    PFN_vkMapMemory2KHR MapMemory2KHR = nullptr;
-    PFN_vkUnmapMemory2KHR UnmapMemory2KHR = nullptr;
-    PFN_vkSetDeviceMemoryPriorityEXT SetDeviceMemoryPriorityEXT = nullptr;
-    PFN_vkCreateImage CreateImage = nullptr;
-    PFN_vkDestroyImage DestroyImage = nullptr;
-    PFN_vkCreateBuffer CreateBuffer = nullptr;
-    PFN_vkDestroyBuffer DestroyBuffer = nullptr;
-    PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements = nullptr;
-    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements = nullptr;
-    PFN_vkGetImageSparseMemoryRequirements GetImageSparseMemoryRequirements = nullptr;
-    PFN_vkQueueBindSparse QueueBindSparse = nullptr;
-    PFN_vkQueueSubmit QueueSubmit = nullptr;
-    PFN_vkQueueSubmit2 QueueSubmit2 = nullptr;
-    PFN_vkQueueSubmit2 QueueSubmit2KHR = nullptr;
-    PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
-    PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
-    PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
-    PFN_vkWaitForPresent2KHR WaitForPresent2KHR = nullptr;
-    PFN_vkSetSwapchainPresentTimingQueueSizeEXT SetSwapchainPresentTimingQueueSizeEXT = nullptr;
-    PFN_vkGetSwapchainTimingPropertiesEXT GetSwapchainTimingPropertiesEXT = nullptr;
-    PFN_vkGetSwapchainTimeDomainPropertiesEXT GetSwapchainTimeDomainPropertiesEXT = nullptr;
-    PFN_vkGetPastPresentationTimingEXT GetPastPresentationTimingEXT = nullptr;
-    PFN_vkGetCalibratedTimestampsKHR GetCalibratedTimestampsKHR = nullptr;
-    PFN_vkAntiLagUpdateAMD AntiLagUpdateAMD = nullptr;
-    PFN_vkCreateFence CreateFence = nullptr;
-    PFN_vkDestroyFence DestroyFence = nullptr;
-    PFN_vkGetFenceStatus GetFenceStatus = nullptr;
-    PFN_vkResetFences ResetFences = nullptr;
-    PFN_vkWaitForFences WaitForFences = nullptr;
-    PFN_vkCreateCommandPool CreateCommandPool = nullptr;
-    PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
-    PFN_vkAllocateCommandBuffers AllocateCommandBuffers = nullptr;
-    PFN_vkBeginCommandBuffer BeginCommandBuffer = nullptr;
-    PFN_vkEndCommandBuffer EndCommandBuffer = nullptr;
-    PFN_vkCmdWriteTimestamp2 CmdWriteTimestamp2 = nullptr;
-    PFN_vkCreateQueryPool CreateQueryPool = nullptr;
-    PFN_vkDestroyQueryPool DestroyQueryPool = nullptr;
-    PFN_vkResetQueryPool ResetQueryPool = nullptr;
-    PFN_vkGetQueryPoolResults GetQueryPoolResults = nullptr;
-    PFN_vkCreateSemaphore CreateSemaphore = nullptr;
-    PFN_vkDestroySemaphore DestroySemaphore = nullptr;
-    PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
-    PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
-    PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
-    PFN_vkDestroyDevice DestroyDevice = nullptr;
-    PFN_vkGetDeviceQueue GetDeviceQueue = nullptr;
-    PFN_vkGetDeviceQueue2 GetDeviceQueue2 = nullptr;
+    VKT_DEVICE_DRIVER_FNS(VKT_DECL_PFN, VKT_DECL_PFN_FB)
 };
+
+inline DriverFns loadDriverFns(PFN_vkGetDeviceProcAddr nextGDPA, VkDevice device) {
+    DriverFns fns{};
+    VKT_DEVICE_DRIVER_FNS(VKT_LOAD_DEV_PFN, VKT_LOAD_DEV_PFN_FB)
+    return fns;
+}
 
 } // namespace vktuning

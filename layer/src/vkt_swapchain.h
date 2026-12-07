@@ -94,7 +94,8 @@ VkResult dCreateSwapchainKHR(DeviceState* ds, LayerInstance* li,
                              const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain);
 void dDestroySwapchainKHR(DeviceState* ds, VkSwapchainKHR swapchain,
                           const VkAllocationCallbacks* pAllocator);
-VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
+VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, uint32_t queueFamily,
+                          const VkPresentInfoKHR* pPresentInfo);
 VkResult dWaitForPresent2KHR(DeviceState* ds, VkSwapchainKHR swapchain,
                              const VkPresentWait2InfoKHR* pPresentWait2Info);
 VkResult dSetSwapchainPresentTimingQueueSizeEXT(DeviceState* ds, VkSwapchainKHR swapchain,

@@ -10,10 +10,16 @@ add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/EHs-c->)
 
 find_package(Vulkan REQUIRED)
 find_path(XXHASH_INCLUDE_DIR xxhash.h REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PANGOCAIRO REQUIRED pangocairo)
+pkg_check_modules(SHADERC REQUIRED shaderc)
+pkg_check_modules(WAYLAND_CLIENT REQUIRED wayland-client)
 
 set(VKT_CORE_SOURCES
   layer/src/vkt_tracker.cpp
   layer/src/vkt_clock.cpp
+  layer/src/vkt_wait.cpp
+  layer/src/vkt_config.cpp
   layer/src/vkt_util.cpp
   layer/src/vkt_stats.cpp
   layer/src/vkt_memory.cpp
@@ -21,23 +27,40 @@ set(VKT_CORE_SOURCES
   layer/src/vkt_bind.cpp
   layer/src/vkt_drm_vrr.cpp
   layer/src/vkt_gpu_busy.cpp
+  layer/src/vkt_rate_ctrl.cpp
+  layer/src/vkt_jit_ctrl.cpp
   layer/src/vkt_pacer.cpp
+  layer/src/vkt_shaders_macro.cpp
+  layer/src/vkt_shaders.cpp
+  layer/src/vkt_hud_format.cpp
+  layer/src/vkt_wayland_input.cpp
+  layer/src/vkt_hud_input.cpp
+  layer/src/vkt_hud_render.cpp
+  layer/src/vkt_hud_gpu.cpp
   layer/src/vkt_swapchain.cpp
   layer/src/vkt_device.cpp
+  layer/src/vkt_device_patch.cpp
   layer/src/vkt_instance.cpp
-  layer/src/vkt_queue.cpp
-  layer/src/vkt_wait.cpp
-  layer/src/vkt_jit_ctrl.cpp
-  layer/src/vkt_rate_ctrl.cpp)
+  layer/src/vkt_queue.cpp)
 
 add_library(vkLayer_tuning SHARED
   ${VKT_CORE_SOURCES}
   layer/src/vkt_layer.cpp)
 
+target_compile_definitions(vkLayer_tuning PRIVATE VK_USE_PLATFORM_WAYLAND_KHR)
+
 target_include_directories(vkLayer_tuning PRIVATE
   ${Vulkan_INCLUDE_DIRS}
   ${XXHASH_INCLUDE_DIR}
+  ${PANGOCAIRO_INCLUDE_DIRS}
+  ${SHADERC_INCLUDE_DIRS}
+  ${WAYLAND_CLIENT_INCLUDE_DIRS}
   ${CMAKE_CURRENT_SOURCE_DIR}/layer/src)
+
+target_link_libraries(vkLayer_tuning PRIVATE
+  ${PANGOCAIRO_LIBRARIES}
+  ${SHADERC_LIBRARIES}
+  ${WAYLAND_CLIENT_LIBRARIES})
 
 target_compile_options(vkLayer_tuning PRIVATE
   $<$<CXX_COMPILER_ID:GNU,Clang>:-fvisibility=hidden -fvisibility-inlines-hidden -Wall -Wextra>

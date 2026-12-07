@@ -13,12 +13,14 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
 #include "vkt_clock.h"
 #include "vkt_config.h"
 #include "vkt_constants.h"
 #include "vkt_driver.h"
+#include "vkt_hud_gpu.h"
 #include "vkt_swapchain.h"
 #include "vkt_tracker.h"
 #include "vkt_util.h"
@@ -191,6 +193,8 @@ struct Stats {
     std::atomic<uint64_t> resDestroys{0};
     std::atomic<uint64_t> resCacheHits{0};
     std::atomic<uint64_t> resDestroyDeferred{0};
+    std::atomic<uint64_t> resCached{0};
+    std::atomic<uint64_t> resCachedPeak{0};
     std::atomic<uint64_t> resTrackerMissing{0};
     std::atomic<uint64_t> resTrackerInvalidations{0};
 };
@@ -202,7 +206,9 @@ struct DeviceState : public MemRefSink {
     Config cfg;
     DriverFns drv;
     PFN_vkGetDeviceProcAddr nextGDPA = nullptr;
+    PFN_vkSetDeviceLoaderData setDeviceLoaderData = nullptr;
     std::vector<QueueKind> queueFamilyKinds;
+    std::vector<VkQueueFlags> queueFamilyFlags;
     std::vector<bool> queueFamilyCanTimestamp;
     uint32_t deviceLocalTypeMask = 0;
     uint32_t hostVisibleTypeMask = 0;
@@ -276,6 +282,7 @@ struct DeviceState : public MemRefSink {
     std::atomic<uint64_t> frames{0};
     Stats stats;
     PacerDeviceState pacer;
+    std::unique_ptr<HudDeviceState> hud;
 
     void attachMemory(uint64_t key) override;
     void detachMemory(uint64_t key) override;
@@ -291,7 +298,8 @@ struct DeviceStateDeleter {
 using DevicePtr = std::unique_ptr<DeviceState, DeviceStateDeleter>;
 
 DevicePtr deviceCreate(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
-                       const VkDeviceCreateInfo* ci, const DriverFns* fns);
+                       const VkDeviceCreateInfo* ci, const DriverFns* fns,
+                       const Config* cfg = nullptr);
 void deviceReport(DeviceState* ds);
 void deviceWaitIdle(DeviceState* ds);
 void deviceQueueWaitIdle(DeviceState* ds, int clockSlot);

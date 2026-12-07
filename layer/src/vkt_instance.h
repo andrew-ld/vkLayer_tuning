@@ -8,6 +8,24 @@
 #include <vulkan/vulkan.h>
 
 #include "vkt_device.h"
+#include "vkt_hook.h"
+#include "vkt_hud_input.h"
+
+// Single source of truth for all downstream VkInstance entry points resolved via nextGIPA.
+#define VKT_INSTANCE_DRIVER_FNS(X)                                                                 \
+    X(GetPhysicalDeviceProperties)                                                                 \
+    X(GetPhysicalDeviceProperties2)                                                                \
+    X(GetPhysicalDeviceMemoryProperties)                                                           \
+    X(GetPhysicalDeviceFormatProperties2)                                                          \
+    X(GetPhysicalDeviceImageFormatProperties2)                                                     \
+    X(GetPhysicalDeviceFeatures2)                                                                  \
+    X(EnumerateDeviceExtensionProperties)                                                          \
+    X(GetPhysicalDeviceSurfacePresentModesKHR)                                                     \
+    X(GetPhysicalDeviceSurfaceCapabilitiesKHR)                                                     \
+    X(GetPhysicalDeviceSurfaceCapabilities2KHR)                                                    \
+    X(GetPhysicalDeviceCalibrateableTimeDomainsKHR)                                                \
+    X(CreateWaylandSurfaceKHR)                                                                     \
+    X(DestroySurfaceKHR)
 
 namespace vktuning {
 
@@ -17,21 +35,22 @@ struct LayerInstance {
     PFN_GetPhysicalDeviceProcAddr nextPDPA = nullptr;
 
     Config cfg;
+    uint32_t apiVersion = VK_API_VERSION_1_0;
     bool pacerSupported = false;
 
-    PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
-    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
-    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2 = nullptr;
-    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
-    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR GetPhysicalDeviceSurfacePresentModesKHR = nullptr;
-    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR GetPhysicalDeviceSurfaceCapabilities2KHR =
-        nullptr;
-    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR
-        GetPhysicalDeviceCalibrateableTimeDomainsKHR = nullptr;
+    VKT_INSTANCE_DRIVER_FNS(VKT_DECL_PFN)
+
+    // Declared before `devices` so devices (and their HUD state) tear down before `hudInput`.
+    HudInput hudInput;
 
     std::mutex mtx; // guards `devices`
     std::vector<DevicePtr> devices;
 };
+
+inline void loadInstanceDriverFns(PFN_vkGetInstanceProcAddr nextGIPA, VkInstance instance,
+                                  LayerInstance& out) {
+    VKT_INSTANCE_DRIVER_FNS(VKT_LOAD_INST_PFN)
+}
 
 void linkInstance(std::unique_ptr<LayerInstance> li);
 std::unique_ptr<LayerInstance> unlinkInstance(VkInstance instance);

@@ -1,4 +1,4 @@
-// vkt_util.h -- logging, OS/file/env helpers, math, hashing, Vulkan helpers, and containers.
+// vkt_util.h -- logging, OS/ioctl helpers, math, hashing, Vulkan helpers, and containers.
 #pragma once
 
 // XXH3 is compiled in rather than linked: the record hash runs once per bind
@@ -34,18 +34,6 @@ long currentPid();
 
 // Retrying kernel ioctl wrapper (retries on EINTR / EAGAIN).
 bool drmIoctl(int fd, unsigned long req, void* arg);
-
-// Environment variable parsing helpers.
-bool envFlag(const char* name, bool def);
-uint64_t envU64(const char* name, uint64_t def);
-double envDouble(const char* name, double def);
-const char* envStr(const char* name, const char* def);
-
-inline VkDeviceSize mbToBytes(uint64_t mb) {
-    constexpr uint64_t kMaxMb = UINT64_MAX >> 20;
-    if (mb > kMaxMb) mb = kMaxMb;
-    return VkDeviceSize(mb) << 20;
-}
 
 // Low-watermark drain target when a budget is exceeded (12.5% band, capped at
 // 256 MB) so pressure drains a contiguous batch instead of drip-evicting.
@@ -222,14 +210,6 @@ inline const T* findPNext(const void* pNext, VkStructureType sType) {
     return nullptr;
 }
 
-template <typename ChainT, VkStructureType kSType>
-inline ChainT* findLayerLinkInfo(const void* pNext) {
-    auto* chain = const_cast<ChainT*>(reinterpret_cast<const ChainT*>(pNext));
-    while (chain && !(chain->sType == kSType && chain->function == VK_LAYER_LINK_INFO))
-        chain = const_cast<ChainT*>(reinterpret_cast<const ChainT*>(chain->pNext));
-    return chain;
-}
-
 template <typename T, typename CallFn> inline bool vkEnumerate(CallFn&& call, std::vector<T>* out) {
     out->clear();
     uint32_t count = 0;
@@ -241,17 +221,6 @@ template <typename T, typename CallFn> inline bool vkEnumerate(CallFn&& call, st
     }
     out->resize(count);
     return !out->empty();
-}
-
-template <typename T>
-inline void loadDeviceFn(PFN_vkGetDeviceProcAddr gdpa, VkDevice device, const char* name, T& out) {
-    out = reinterpret_cast<T>(gdpa(device, name));
-}
-
-template <typename T>
-inline void loadInstanceFn(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, const char* name,
-                           T& out) {
-    out = reinterpret_cast<T>(gipa(instance, name));
 }
 
 template <typename Fn> inline Fn pickCoreOrExt(Fn coreFn, Fn extFn, bool preferExt) {

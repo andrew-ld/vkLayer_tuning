@@ -225,6 +225,9 @@ bool cacheRetireLocked(DeviceState* ds, CachedRes& e, std::vector<CachedRes>& ev
     ds->cacheIndex.emplace(stored.isImage ? stored.imageDesc.hash : stored.bufferDesc.hash, slot);
     ds->cacheFifo.emplace_back(slot, stored.seq);
     ds->stats.resDestroyDeferred++;
+    const uint64_t liveAfter = uint64_t(ds->cache.size() - ds->cacheFree.size());
+    ds->stats.resCached.store(liveAfter, std::memory_order_relaxed);
+    updateAtomicMax(ds->stats.resCachedPeak, liveAfter);
     return true;
 }
 
@@ -244,6 +247,8 @@ bool tryResurrectCached(DeviceState* ds, uint64_t hash, DescMapT& descMap, Match
         c = CachedRes{};
         ds->cacheIndex.erase(it);
         ds->cacheFree.push_back(slot);
+        ds->stats.resCached.store(uint64_t(ds->cache.size() - ds->cacheFree.size()),
+                                  std::memory_order_relaxed);
         *out = hit;
         return true;
     }

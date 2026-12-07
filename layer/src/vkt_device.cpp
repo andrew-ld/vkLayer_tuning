@@ -36,6 +36,7 @@ void destroyResourceCache(DeviceState* ds) {
     ds->cacheIndex.clear();
     ds->cacheFree.clear();
     ds->cacheFifo.clear();
+    ds->stats.resCached.store(0, std::memory_order_relaxed);
 }
 
 void destroyQuarantinedMemory(DeviceState* ds) {
@@ -52,13 +53,13 @@ void destroyQuarantinedMemory(DeviceState* ds) {
 } // namespace
 
 DevicePtr deviceCreate(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
-                       const VkDeviceCreateInfo* ci, const DriverFns* fns) {
+                       const VkDeviceCreateInfo* ci, const DriverFns* fns, const Config* cfg) {
     DevicePtr ds(new DeviceState());
     ds->instance = instance;
     ds->phys = phys;
     ds->device = device;
     ds->drv = *fns;
-    ds->cfg = Config::fromEnv();
+    ds->cfg = cfg ? *cfg : Config::fromEnv();
     ds->clock.init(&ds->drv, device);
 
     if (!hasRequiredSparseFns(ds->drv)) {
@@ -103,6 +104,7 @@ void DeviceState::markUncacheable(uint64_t key) {
 
 void deviceDestroy(DeviceState* ds) {
     if (!ds) return;
+    hudDeviceDestroy(ds);
     if (!ds->cfg.enabled) {
         if (ds->cfg.paceEnabled) deviceReport(ds);
         pacerDeviceDestroy(ds);
