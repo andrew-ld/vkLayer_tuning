@@ -39,6 +39,20 @@ struct HudMetricsSnapshot {
     HudCacheGroup mem{};
     HudCacheGroup sparse{};
     HudCacheGroup resource{};
+
+    // Host-visible staging allocation pool telemetry.
+    bool hasHostStats = false;
+    HudCacheGroup host{};
+
+    // Persistent CPU mapping cache telemetry.
+    bool hasMapStats = false;
+    uint64_t hostMaps = 0;
+    uint64_t hostMapHits = 0;
+    uint64_t hostUnmapSkipped = 0;
+
+    // Fence handle pool telemetry.
+    bool hasFenceStats = false;
+    HudCacheGroup fence{};
 };
 
 struct HudRenderTarget {

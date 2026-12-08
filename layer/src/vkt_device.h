@@ -22,6 +22,7 @@
 #include "vkt_driver.h"
 #include "vkt_hud_gpu.h"
 #include "vkt_swapchain.h"
+#include "vkt_sync.h"
 #include "vkt_tracker.h"
 #include "vkt_util.h"
 
@@ -34,14 +35,19 @@ struct MemoryRec {
     uint32_t allocFlags = 0;
     uint32_t priorityBits = kDefaultPriorityBits;
     uint32_t bdaAlignment = 0;
-    bool sparse = false;            // has been referenced by a sparse bind
-    bool quarantined = false;       // freed by app, still owned by the layer
-    bool sparseQuarantined = false; // quarantined entry awaiting GPU safety clock
-    bool cacheable = false;         // may be handed back out from the reuse pool
-    bool inPool = false;            // currently indexed in ds->pools
-    bool dirtyPool = false;         // flipped to !cacheable while quarantined in ds->quarantine
-    bool customAlloc = false;       // allocated with application VkAllocationCallbacks
-    bool hostMapped = false;        // currently host-mapped via vkMapMemory/2
+    bool sparse = false;             // has been referenced by a sparse bind
+    bool quarantined = false;        // freed by app, still owned by the layer
+    bool sparseQuarantined = false;  // quarantined entry awaiting GPU safety clock
+    bool cacheable = false;          // may be handed back out from the reuse pool
+    bool inPool = false;             // currently indexed in ds->pools
+    bool dirtyPool = false;          // flipped to !cacheable while quarantined in ds->quarantine
+    bool customAlloc = false;        // allocated with application VkAllocationCallbacks
+    bool hostMapped = false;         // currently host-mapped from app's perspective
+    bool everHostMapped = false;     // mapped at least once by the app (CPU staging indicator)
+    bool countedAsHostAlloc = false; // included in stats.memHostAllocs for this allocation lifetime
+    bool noPersistentMap = false;    // opted out of persistent map (placed/special flags or failed)
+    bool inHostPool = false;         // quarantined inside host-visible staging pool
+    void* persistentBase = nullptr;  // layer-held full-range (0, VK_WHOLE_SIZE) CPU mapping
     uint64_t stamp = 0;
     bool hasAlloc = false;
     VkAllocationCallbacks alloc{};
@@ -175,6 +181,19 @@ struct Stats {
     std::atomic<uint64_t> memEvictDeferred{0};
     std::atomic<uint64_t> memOomRetries{0};
     std::atomic<VkDeviceSize> memPoolPeakBytes{0};
+    std::atomic<uint64_t> memMaps{0};
+    std::atomic<uint64_t> memMapHits{0};
+    std::atomic<uint64_t> memUnmapSkipped{0};
+    std::atomic<uint64_t> memHostAllocs{0};
+    std::atomic<uint64_t> memHostPoolHits{0};
+    std::atomic<uint64_t> memHostPooled{0};
+    std::atomic<VkDeviceSize> memHostPeakBytes{0};
+
+    // Fence handle pooling (sync.*)
+    std::atomic<uint64_t> fenceCreates{0};
+    std::atomic<uint64_t> fencePoolHits{0};
+    std::atomic<uint64_t> fencePooled{0};
+    std::atomic<uint64_t> fencePoolPeak{0};
 
     // Sparse bind filtering, coalescing & deferred unbinds (sparse.*)
     std::atomic<uint64_t> sparseOpsCoalesced{0};
@@ -223,6 +242,7 @@ struct DeviceState : public MemRefSink {
 
     // Fast-path atomic mirrors read lock-free before acquiring ds->mtx.
     alignas(64) std::atomic<VkDeviceSize> quarantineBytes{0};
+    std::atomic<VkDeviceSize> hostPoolBytes{0};
     std::atomic<uint32_t> sparseQuarantineCount{0};
     std::atomic<VkDeviceSize> retainedBytesAtomic{0};
     std::atomic<uint32_t> pendingReleaseCount{0};
@@ -245,6 +265,8 @@ struct DeviceState : public MemRefSink {
     std::unordered_map<uint64_t, uint32_t> memTrackers;
     std::unordered_map<PoolKey, PoolSizeMap, PoolKeyHash> pools;
     std::vector<VkDeviceMemory> quarantine;
+    // Host-visible staging allocations kept mapped in CPU VA space under hostPoolBudget.
+    std::vector<VkDeviceMemory> hostQuarantine;
     // Non-cacheable quarantined memories waiting solely to be freed, kept
     // separate so eviction does not scan cacheable quarantine entries.
     std::vector<VkDeviceMemory> nonCacheableQuarantine;
@@ -275,12 +297,14 @@ struct DeviceState : public MemRefSink {
     uint64_t nextCacheSeq = 0;
 
     uint64_t nextTrackerId = 0;
-    // Tombstones in `quarantine` left by reused handles; drives compaction.
+    // Tombstones in `quarantine` / `hostQuarantine` left by reused handles; drives compaction.
     uint32_t quarantineStale = 0;
+    uint32_t hostQuarantineStale = 0;
     VkDeviceSize retainedBytes = 0;
     // Presents seen, one per frame; drives the periodic statistics line.
     std::atomic<uint64_t> frames{0};
     Stats stats;
+    SyncDeviceState sync;
     PacerDeviceState pacer;
     std::unique_ptr<HudDeviceState> hud;
 

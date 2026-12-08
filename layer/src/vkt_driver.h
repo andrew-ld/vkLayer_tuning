@@ -58,6 +58,7 @@
     X(GetFenceStatus)                                                                              \
     X(ResetFences)                                                                                 \
     X(WaitForFences)                                                                               \
+    X(ImportFenceFdKHR)                                                                            \
     X(CreateCommandPool)                                                                           \
     X(DestroyCommandPool)                                                                          \
     X(AllocateCommandBuffers)                                                                      \

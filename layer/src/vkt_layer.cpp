@@ -500,6 +500,16 @@ VKT_DEVICE_HOOK_RESULT(GetPastPresentationTimingEXT,
                        (ds, pPastPresentationTimingInfo, pPastPresentationTimingProperties))
 VKT_DEVICE_HOOK_VOID(AntiLagUpdateAMD, (VkDevice device, const VkAntiLagDataAMD* pData),
                      (ds, pData))
+VKT_DEVICE_HOOK_RESULT(CreateFence,
+                       (VkDevice device, const VkFenceCreateInfo* pCreateInfo,
+                        const VkAllocationCallbacks* pAllocator, VkFence* pFence),
+                       (ds, pCreateInfo, pAllocator, pFence))
+VKT_DEVICE_HOOK_VOID(DestroyFence,
+                     (VkDevice device, VkFence fence, const VkAllocationCallbacks* pAllocator),
+                     (ds, fence, pAllocator))
+VKT_DEVICE_HOOK_RESULT(ImportFenceFdKHR,
+                       (VkDevice device, const VkImportFenceFdInfoKHR* pImportFenceFdInfo),
+                       (ds, pImportFenceFdInfo))
 
 // -------------------------------------------------- queue & sync hooks
 
@@ -574,7 +584,8 @@ VKT_VK_HOOK(VkResult) hQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pP
     if (!findQueue(queue, &qi)) return VK_ERROR_INITIALIZATION_FAILED;
     if (!qi.ds->drv.QueuePresentKHR) return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkResult r = dQueuePresentKHR(qi.ds, queue, qi.family, pPresentInfo);
-    if (qi.ds->cfg.enabled || qi.ds->cfg.paceEnabled) {
+    if (qi.ds->cfg.enabled || qi.ds->cfg.paceEnabled || qi.ds->cfg.hostPool ||
+        qi.ds->cfg.fencePool) {
         const uint64_t every = qi.ds->cfg.statsEveryFrames;
         const uint64_t frame = qi.ds->frames.fetch_add(1, std::memory_order_relaxed) + 1;
         if (every && frame % every == 0) deviceReport(qi.ds);
@@ -601,6 +612,8 @@ PFN_vkVoidFunction VKAPI_CALL layerPDPA(VkInstance instance, const char* pName);
     X(DestroyBuffer)                                                                               \
     X(QueueBindSparse)                                                                             \
     X(QueueSubmit)                                                                                 \
+    X(CreateFence)                                                                                 \
+    X(DestroyFence)                                                                                \
     X(DeviceWaitIdle)                                                                              \
     X(QueueWaitIdle)
 
@@ -620,7 +633,8 @@ PFN_vkVoidFunction VKAPI_CALL layerPDPA(VkInstance instance, const char* pName);
     X(UnmapMemory2)                                                                                \
     X(MapMemory2KHR)                                                                               \
     X(UnmapMemory2KHR)                                                                             \
-    X(SetDeviceMemoryPriorityEXT)
+    X(SetDeviceMemoryPriorityEXT)                                                                  \
+    X(ImportFenceFdKHR)
 
 #define VKT_PHYS_DEVICE_HOOKS(X)                                                                   \
     X(GetPhysicalDeviceSurfacePresentModesKHR)                                                     \

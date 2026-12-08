@@ -482,8 +482,10 @@ void pushPresentMetrics(DeviceState* ds, HudDeviceState* hud) {
         sparseOpsDropped += loadRelaxed(s.sparseOpsDropped);
     }
 
-    snap.mem.total = memAllocs;
-    snap.mem.hits = loadRelaxed(st.memPoolHits);
+    const uint64_t hostAllocs = loadRelaxed(st.memHostAllocs);
+    const uint64_t hostHits = loadRelaxed(st.memHostPoolHits);
+    snap.mem.total = subSat(memAllocs, hostAllocs);
+    snap.mem.hits = subSat(loadRelaxed(st.memPoolHits), hostHits);
     snap.mem.cached = loadRelaxed(ds->quarantineBytes) >> 20;
     snap.mem.peak = loadRelaxed(st.memPoolPeakBytes) >> 20;
     snap.mem.inMegabytes = true;
@@ -502,6 +504,25 @@ void pushPresentMetrics(DeviceState* ds, HudDeviceState* hud) {
 
     snap.hasCacheStats =
         ds->cfg.enabled && (snap.mem.total > 0 || snap.sparse.total > 0 || snap.resource.total > 0);
+
+    snap.host.total = hostAllocs;
+    snap.host.hits = hostHits;
+    snap.host.cached = loadRelaxed(ds->hostPoolBytes) >> 20;
+    snap.host.peak = loadRelaxed(st.memHostPeakBytes) >> 20;
+    snap.host.inMegabytes = true;
+    snap.hasHostStats = ds->cfg.hostPool && (snap.host.hits > 0 || snap.host.cached > 0);
+
+    snap.hostMaps = loadRelaxed(st.memMaps);
+    snap.hostMapHits = loadRelaxed(st.memMapHits);
+    snap.hostUnmapSkipped = loadRelaxed(st.memUnmapSkipped);
+    snap.hasMapStats = ds->cfg.hostPool && (snap.hostMaps > 0 || snap.hostUnmapSkipped > 0);
+
+    snap.fence.total = loadRelaxed(st.fenceCreates);
+    snap.fence.hits = loadRelaxed(st.fencePoolHits);
+    snap.fence.cached = loadRelaxed(ds->sync.fencePoolCount);
+    snap.fence.peak = loadRelaxed(st.fencePoolPeak);
+    snap.fence.inMegabytes = false;
+    snap.hasFenceStats = ds->cfg.fencePool && (snap.fence.hits > 0 || snap.fence.cached > 0);
 
     hud->renderThread.updateMetrics(snap);
 }

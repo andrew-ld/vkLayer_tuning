@@ -34,7 +34,8 @@ int formatCacheStats(const DeviceState* ds, char* out, size_t n) {
         "mem.poolBestFit=%llu mem.poolHitMB=%llu "
         "mem.pooled=%llu mem.evicted=%llu mem.evictedMB=%llu mem.evictBatches=%llu "
         "mem.evictMulti=%llu mem.evictMaxBatch=%llu mem.evictDeferred=%llu mem.oomRetries=%llu "
-        "mem.poolMB=%llu mem.poolPeakMB=%llu | "
+        "mem.poolMB=%llu mem.poolPeakMB=%llu mem.hostHits=%llu mem.hostMB=%llu "
+        "mem.hostPeakMB=%llu mem.maps=%llu mem.mapHits=%llu mem.unmapSkip=%llu | "
         "sparse.calls=%llu sparse.submitted=%llu sparse.skipped=%llu sparse.fastPath=%llu "
         "sparse.opsIn=%llu sparse.opsDropped=%llu sparse.opsCoalesced=%llu "
         "sparse.unbindsDeferred=%llu sparse.relBatches=%llu sparse.relTiles=%llu "
@@ -42,7 +43,8 @@ int formatCacheStats(const DeviceState* ds, char* out, size_t n) {
         "sparse.relWaits=%llu sparse.compactions=%llu sparse.retainedMB=%llu "
         "sparse.retainedPeakMB=%llu sparse.relPending=%llu | "
         "res.creates=%llu res.destroys=%llu res.cacheHits=%llu res.destroyDeferred=%llu "
-        "res.trackerMissing=%llu res.trackerInvalidations=%llu",
+        "res.trackerMissing=%llu res.trackerInvalidations=%llu | "
+        "sync.fenceCreates=%llu sync.fenceHits=%llu sync.fencePooled=%llu",
         asUll(memAllocs), asUll(loadRelaxed(st.memUncacheable)), asUll(memFrees),
         asUll(loadRelaxed(st.memPoolHits)), asUll(loadRelaxed(st.memPoolBestFit)),
         asUll(loadRelaxed(st.memPoolHitBytes) >> 20), asUll(loadRelaxed(st.memPooled)),
@@ -50,7 +52,10 @@ int formatCacheStats(const DeviceState* ds, char* out, size_t n) {
         asUll(loadRelaxed(st.memEvictBatches)), asUll(loadRelaxed(st.memEvictMulti)),
         asUll(loadRelaxed(st.memEvictMaxBatch)), asUll(loadRelaxed(st.memEvictDeferred)),
         asUll(loadRelaxed(st.memOomRetries)), asUll(loadRelaxed(ds->quarantineBytes) >> 20),
-        asUll(loadRelaxed(st.memPoolPeakBytes) >> 20), asUll(sparseCalls), asUll(sparseSubmitted),
+        asUll(loadRelaxed(st.memPoolPeakBytes) >> 20), asUll(loadRelaxed(st.memHostPoolHits)),
+        asUll(loadRelaxed(ds->hostPoolBytes) >> 20), asUll(loadRelaxed(st.memHostPeakBytes) >> 20),
+        asUll(loadRelaxed(st.memMaps)), asUll(loadRelaxed(st.memMapHits)),
+        asUll(loadRelaxed(st.memUnmapSkipped)), asUll(sparseCalls), asUll(sparseSubmitted),
         asUll(sparseSkipped), asUll(sparseFastPath), asUll(sparseOpsIn), asUll(sparseOpsDropped),
         asUll(loadRelaxed(st.sparseOpsCoalesced)), asUll(loadRelaxed(st.sparseUnbindsDeferred)),
         asUll(loadRelaxed(st.sparseRelBatches)), asUll(relTiles), asUll(relOps),
@@ -61,7 +66,8 @@ int formatCacheStats(const DeviceState* ds, char* out, size_t n) {
         asUll(loadRelaxed(ds->pendingReleaseCount)), asUll(loadRelaxed(st.resCreates)),
         asUll(loadRelaxed(st.resDestroys)), asUll(loadRelaxed(st.resCacheHits)),
         asUll(loadRelaxed(st.resDestroyDeferred)), asUll(loadRelaxed(st.resTrackerMissing)),
-        asUll(loadRelaxed(st.resTrackerInvalidations)));
+        asUll(loadRelaxed(st.resTrackerInvalidations)), asUll(loadRelaxed(st.fenceCreates)),
+        asUll(loadRelaxed(st.fencePoolHits)), asUll(loadRelaxed(st.fencePooled)));
 }
 
 void formatPacerStats(const DeviceState* ds, const PacerStatsSnapshot& ps, char* out, size_t n) {

@@ -33,6 +33,14 @@ struct Config {
     VkDeviceSize quarantineBudget = mbToBytes(kDefaultBudgetMb);
     VkDeviceSize retainedBudget = mbToBytes(kDefaultBudgetMb);
 
+    // Host-visible staging memory pool & persistent CPU mappings.
+    bool hostPool = true;
+    VkDeviceSize hostPoolBudget = mbToBytes(kDefaultHostPoolMb);
+
+    // Fence handle pooling.
+    bool fencePool = true;
+    uint32_t fencePoolMax = kDefaultFencePoolMax;
+
     // Dynamic VRR hardware frame pacer.
     bool paceEnabled = true;
     double paceMinVrrHz = 0.0; // 0 = auto-detected from DRM/EDID

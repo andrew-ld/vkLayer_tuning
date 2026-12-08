@@ -205,6 +205,9 @@ HudLayout computeHudLayout(const HudRenderTarget& target, const HudMetricsSnapsh
     totalH += L.sectionBlockHeight(2);                            // FRAMETIME (2 rows)
     if (m.hasPacer) totalH += L.sectionBlockHeight(5);            // GPU & PACER (5 rows)
     if (m.hasCacheStats) totalH += 3.0 * L.sectionBlockHeight(2); // MEMORY / SPARSE / RESOURCE
+    if (m.hasHostStats) totalH += L.sectionBlockHeight(2);        // HOST POOL (2 rows)
+    if (m.hasMapStats) totalH += L.sectionBlockHeight(2);         // CPU MAPPING (2 rows)
+    if (m.hasFenceStats) totalH += L.sectionBlockHeight(2);       // FENCE POOL (2 rows)
     totalH += L.padY;
 
     const uint32_t margin =
@@ -473,6 +476,24 @@ struct HudPainter {
                                    : (hitRate >= 50.0 ? palette::kAccentOk : palette::kAccentSky);
         drawPairRow("Hit Rate", v0, rateColor, "Cached", v1, palette::kTextWhite, false);
     }
+
+    void drawCpuMapping(const HudMetricsSnapshot& m) {
+        beginSection("CPU MAPPING", "Persistent");
+        char v0[64];
+        char v1[64];
+        formatU64(v0, sizeof(v0), m.hostMaps);
+        formatU64(v1, sizeof(v1), m.hostMapHits);
+        drawPairRow("Total", v0, palette::kTextWhite, "Hits", v1, palette::kTextWhite, true);
+
+        const double mapRate =
+            (m.hostMaps > 0) ? (100.0 * double(m.hostMapHits) / double(m.hostMaps)) : 0.0;
+        formatPct(v0, sizeof(v0), mapRate);
+        formatU64(v1, sizeof(v1), m.hostUnmapSkipped);
+        const Rgba rateColor = (m.hostMaps == 0)
+                                   ? palette::kTextWhite
+                                   : (mapRate >= 50.0 ? palette::kAccentOk : palette::kAccentSky);
+        drawPairRow("Hit Rate", v0, rateColor, "Kept Mapped", v1, palette::kTextWhite, false);
+    }
 };
 
 bool copySurfacePixels(cairo_surface_t* surface, const HudLayout& L, const HudRenderTarget& target,
@@ -697,6 +718,9 @@ bool HudCairoRenderer::render(const HudRenderTarget& target, const HudMetricsSna
         p.drawCacheGroup("SPARSE", m.sparse);
         p.drawCacheGroup("RESOURCE", m.resource);
     }
+    if (m.hasHostStats) p.drawCacheGroup("HOST POOL", m.host);
+    if (m.hasMapStats) p.drawCpuMapping(m);
+    if (m.hasFenceStats) p.drawCacheGroup("FENCE POOL", m.fence);
     cairo_restore(cr_);
     cairo_surface_flush(surface_);
 

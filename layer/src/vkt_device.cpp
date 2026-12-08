@@ -43,8 +43,14 @@ void destroyQuarantinedMemory(DeviceState* ds) {
     std::lock_guard<std::mutex> memLk(ds->memMtx);
     for (auto& entry : ds->mem) {
         MemoryRec& rec = entry.second;
-        if (rec.quarantined && ds->drv.FreeMemory)
-            ds->drv.FreeMemory(ds->device, rec.handle, rec.hasAlloc ? &rec.alloc : nullptr);
+        if (rec.quarantined) {
+            if (rec.persistentBase != nullptr && ds->drv.UnmapMemory) {
+                ds->drv.UnmapMemory(ds->device, rec.handle);
+                rec.persistentBase = nullptr;
+            }
+            if (ds->drv.FreeMemory)
+                ds->drv.FreeMemory(ds->device, rec.handle, rec.hasAlloc ? &rec.alloc : nullptr);
+        }
     }
     ds->mem.clear();
     ds->memTrackers.clear();
@@ -62,6 +68,12 @@ DevicePtr deviceCreate(VkInstance instance, VkPhysicalDevice phys, VkDevice devi
     ds->cfg = cfg ? *cfg : Config::fromEnv();
     ds->clock.init(&ds->drv, device);
 
+    if (!ds->drv.AllocateMemory || !ds->drv.FreeMemory || !ds->drv.MapMemory ||
+        !ds->drv.UnmapMemory)
+        ds->cfg.hostPool = false;
+    if (!ds->drv.CreateFence || !ds->drv.DestroyFence || !ds->drv.ResetFences)
+        ds->cfg.fencePool = false;
+
     if (!hasRequiredSparseFns(ds->drv)) {
         logMsg(ds->cfg, "missing driver entry points, running as pass-through");
         ds->cfg.enabled = false;
@@ -69,12 +81,11 @@ DevicePtr deviceCreate(VkInstance instance, VkPhysicalDevice phys, VkDevice devi
         logMsg(ds->cfg, "device does not enable sparseBinding, running as pass-through");
         ds->cfg.enabled = false;
     }
-    if (ds->cfg.enabled) {
+    if (ds->cfg.enabled || ds->cfg.hostPool || ds->cfg.fencePool) {
         logMsg(ds->cfg,
-               "active (quarantine %llu MB, retained %llu MB, deferUnbind %d, resourceCache %d, "
-               "ignoreZeroInit %d)",
-               asUll(ds->cfg.quarantineBudget >> 20), asUll(ds->cfg.retainedBudget >> 20),
-               int(ds->cfg.deferUnbind), int(ds->cfg.resourceCache), int(ds->cfg.ignoreZeroInit));
+               "active (sparse %d, quarantine %llu MB, hostPool %d/%llu MB, fencePool %d/%u)",
+               int(ds->cfg.enabled), asUll(ds->cfg.quarantineBudget >> 20), int(ds->cfg.hostPool),
+               asUll(ds->cfg.hostPoolBudget >> 20), int(ds->cfg.fencePool), ds->cfg.fencePoolMax);
     }
     return ds;
 }
@@ -106,7 +117,15 @@ void deviceDestroy(DeviceState* ds) {
     if (!ds) return;
     hudDeviceDestroy(ds);
     if (!ds->cfg.enabled) {
-        if (ds->cfg.paceEnabled) deviceReport(ds);
+        if (ds->drv.DeviceWaitIdle &&
+            (loadRelaxed(ds->hostPoolBytes) > 0 || loadRelaxed(ds->sync.fencePoolCount) > 0))
+            ds->drv.DeviceWaitIdle(ds->device);
+        syncDeviceDestroy(ds);
+        destroyQuarantinedMemory(ds);
+        ds->pools.clear();
+        ds->hostQuarantine.clear();
+        ds->hostPoolBytes.store(0, std::memory_order_relaxed);
+        if (ds->cfg.paceEnabled || ds->cfg.hostPool || ds->cfg.fencePool) deviceReport(ds);
         pacerDeviceDestroy(ds);
         ds->clock.destroy();
         delete ds;
@@ -115,6 +134,7 @@ void deviceDestroy(DeviceState* ds) {
 
     if (ds->drv.DeviceWaitIdle) ds->drv.DeviceWaitIdle(ds->device);
     ds->clock.allIdle();
+    syncDeviceDestroy(ds);
     destroyResourceCache(ds);
 
     std::vector<DeferredResDestroy> pendingRes;
@@ -133,8 +153,10 @@ void deviceDestroy(DeviceState* ds) {
 
     ds->pools.clear();
     ds->quarantine.clear();
+    ds->hostQuarantine.clear();
     ds->nonCacheableQuarantine.clear();
     ds->quarantineBytes.store(0, std::memory_order_relaxed);
+    ds->hostPoolBytes.store(0, std::memory_order_relaxed);
     ds->sparseQuarantineCount.store(0, std::memory_order_relaxed);
     ds->nonCacheableCount.store(0, std::memory_order_relaxed);
     ds->dirtyPoolCount.store(0, std::memory_order_relaxed);

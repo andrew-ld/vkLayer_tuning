@@ -103,6 +103,10 @@ void parseCacheAndStats(const EnvReader& env, bool disabled, Config& c) {
     c.resourceCacheMax = env.u32("VK_TUNING_RESOURCE_CACHE_MAX", kDefaultResourceCacheMax);
     c.quarantineBudget = mbToBytes(env.u64("VK_TUNING_QUARANTINE_MB", kDefaultBudgetMb));
     c.retainedBudget = mbToBytes(env.u64("VK_TUNING_RETAINED_MB", kDefaultBudgetMb));
+    c.hostPool = !disabled && env.flag("VK_TUNING_HOST_POOL", true);
+    c.hostPoolBudget = mbToBytes(env.u64("VK_TUNING_HOST_POOL_MB", kDefaultHostPoolMb));
+    c.fencePool = !disabled && env.flag("VK_TUNING_FENCE_POOL", true);
+    c.fencePoolMax = env.u32("VK_TUNING_FENCE_POOL_MAX", kDefaultFencePoolMax);
     c.statsFilePath = env.str("VK_TUNING_STATS_FILE", kDefaultStatsFile);
 }
 
