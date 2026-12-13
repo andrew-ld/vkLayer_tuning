@@ -2,72 +2,64 @@
 #include "vkt_shaders_macro.h"
 
 #include <cstring>
+#include <memory>
+#include <string_view>
 
 namespace vktuning {
 
+namespace {
+
+struct ShadercCompilerDeleter {
+    void operator()(shaderc_compiler_t p) const { shaderc_compiler_release(p); }
+};
+struct ShadercOptionsDeleter {
+    void operator()(shaderc_compile_options_t p) const { shaderc_compile_options_release(p); }
+};
+struct ShadercResultDeleter {
+    void operator()(shaderc_compilation_result_t p) const { shaderc_result_release(p); }
+};
+
+using ScopedShadercCompiler =
+    std::unique_ptr<std::remove_pointer_t<shaderc_compiler_t>, ShadercCompilerDeleter>;
+using ScopedShadercOptions =
+    std::unique_ptr<std::remove_pointer_t<shaderc_compile_options_t>, ShadercOptionsDeleter>;
+using ScopedShadercResult =
+    std::unique_ptr<std::remove_pointer_t<shaderc_compilation_result_t>, ShadercResultDeleter>;
+
+} // namespace
+
 CompiledShader compileGlslToSpirv(const char* name, shaderc_shader_kind stage,
                                   const char* glslSource) {
-    CompiledShader out{};
-    if (!name || !glslSource) {
-        out.error = "null shader name or source";
-        return out;
-    }
+    if (!name || !glslSource) return std::unexpected("null shader name or source");
 
-    shaderc_compiler_t compiler = shaderc_compiler_initialize();
-    if (!compiler) {
-        out.error = "shaderc_compiler_initialize failed";
-        return out;
-    }
+    const ScopedShadercCompiler compiler(shaderc_compiler_initialize());
+    if (!compiler) return std::unexpected("shaderc_compiler_initialize failed");
 
-    shaderc_compile_options_t options = shaderc_compile_options_initialize();
-    if (!options) {
-        shaderc_compiler_release(compiler);
-        out.error = "shaderc_compile_options_initialize failed";
-        return out;
-    }
+    const ScopedShadercOptions options(shaderc_compile_options_initialize());
+    if (!options) return std::unexpected("shaderc_compile_options_initialize failed");
 
-    shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan,
+    shaderc_compile_options_set_target_env(options.get(), shaderc_target_env_vulkan,
                                            shaderc_env_version_vulkan_1_3);
-    shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
+    shaderc_compile_options_set_optimization_level(options.get(),
+                                                   shaderc_optimization_level_performance);
 
-    shaderc_compilation_result_t result = shaderc_compile_into_spv(
-        compiler, glslSource, std::strlen(glslSource), stage, name, "main", options);
-
-    if (!result) {
-        out.error = "shaderc_compile_into_spv returned null";
-    } else if (shaderc_result_get_compilation_status(result) !=
-               shaderc_compilation_status_success) {
-        const char* msg = shaderc_result_get_error_message(result);
-        out.error = msg ? msg : "shader compilation failed";
-    } else {
-        const size_t bytes = shaderc_result_get_length(result);
-        const char* data = shaderc_result_get_bytes(result);
-        if (data && bytes >= sizeof(uint32_t) && (bytes % sizeof(uint32_t)) == 0) {
-            out.spirv.resize(bytes / sizeof(uint32_t));
-            std::memcpy(out.spirv.data(), data, bytes);
-            out.valid = true;
-        } else {
-            out.error = "invalid SPIR-V byte length";
-        }
+    const std::string_view src(glslSource);
+    const ScopedShadercResult result(shaderc_compile_into_spv(
+        compiler.get(), src.data(), src.size(), stage, name, "main", options.get()));
+    if (!result) return std::unexpected("shaderc_compile_into_spv returned null");
+    if (shaderc_result_get_compilation_status(result.get()) != shaderc_compilation_status_success) {
+        const char* msg = shaderc_result_get_error_message(result.get());
+        return std::unexpected(msg ? msg : "shader compilation failed");
     }
 
-    if (result) shaderc_result_release(result);
-    shaderc_compile_options_release(options);
-    shaderc_compiler_release(compiler);
-    return out;
-}
+    const size_t bytes = shaderc_result_get_length(result.get());
+    const char* data = shaderc_result_get_bytes(result.get());
+    if (!data || bytes < sizeof(uint32_t) || (bytes % sizeof(uint32_t)) != 0)
+        return std::unexpected("invalid SPIR-V byte length");
 
-VkShaderModule createShaderModule(PFN_vkCreateShaderModule createFn, VkDevice device,
-                                  const CompiledShader& compiled) {
-    if (!createFn || device == VK_NULL_HANDLE || !compiled.valid || compiled.spirv.empty())
-        return VK_NULL_HANDLE;
-    VkShaderModuleCreateInfo ci{};
-    ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    ci.codeSize = compiled.spirv.size() * sizeof(uint32_t);
-    ci.pCode = compiled.spirv.data();
-    VkShaderModule mod = VK_NULL_HANDLE;
-    if (createFn(device, &ci, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
-    return mod;
+    std::vector<uint32_t> spirv(bytes / sizeof(uint32_t));
+    std::memcpy(spirv.data(), data, bytes);
+    return spirv;
 }
 
 } // namespace vktuning

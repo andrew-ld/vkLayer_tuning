@@ -2,17 +2,20 @@
 // synchronization2, pushDescriptor, hostImageCopy, timelineSemaphore).
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
-#include <unordered_map>
+#include <optional>
 #include <vector>
 #include <vulkan/vulkan.h>
 
 #include "vkt_hud_format.h"
 #include "vkt_hud_render.h"
-#include "vkt_util.h"
+#include "vkt_util_containers.h"
+#include "vkt_util_lock.h"
+#include "vkt_util_vk.h"
+#include "vkt_vk_raii.h"
 
 namespace vktuning {
 
@@ -21,16 +24,17 @@ struct LayerInstance;
 class HudInput;
 
 struct HudFrameSlot {
-    VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
-    VkSemaphore doneSem = VK_NULL_HANDLE; // binary semaphore waited by vkQueuePresentKHR
+    vk::CommandBuffer cmdBuf;
+    OwnedSemaphore doneSem; // binary semaphore waited by vkQueuePresentKHR
     uint64_t submittedTimeline = 0;
-    std::vector<VkSemaphoreSubmitInfo> waitSemScratch;
+    std::vector<vk::SemaphoreSubmitInfo> waitSemScratch;
 };
 
 struct HudTexture {
-    VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
+    // Declared in reverse destruction order: view -> image -> mem.
+    OwnedMemory mem;
+    OwnedImage image;
+    OwnedImageView view;
     uint32_t width = 0;
     uint32_t height = 0;
     HudPixelFormat format{};
@@ -39,46 +43,51 @@ struct HudTexture {
 };
 
 struct HudSwapchainState {
+    struct SwapchainLock {};
     static constexpr uint32_t kSlots = 3;
     static constexpr uint32_t kTextures = 2; // ping-pong textures for stall-free hostImageCopy
 
-    VkSwapchainKHR handle = VK_NULL_HANDLE;
-    VkExtent2D extent{0, 0};
-    VkFormat swapchainFormat = VK_FORMAT_UNDEFINED;
-    VkColorSpaceKHR swapchainColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    vk::SwapchainKHR handle;
+    vk::Extent2D extent{0, 0};
+    vk::Format swapchainFormat = vk::Format::eUndefined;
+    vk::ColorSpaceKHR swapchainColorSpace = vk::ColorSpaceKHR::eSrgbNonlinear;
     HudPixelFormat hudFormat{};
+    vk::PipelineLayout pipelineLayout; // non-owning copy from HudDeviceState
 
-    std::mutex mtx;
-    bool destroyed = false;
+    TaggedMutex<SwapchainLock> mtx;
+    bool destroyed VKT_GUARDED_BY(mtx) = false;
 
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    std::vector<VkImage> images;
-    std::vector<VkImageView> imageViews;
+    OwnedPipeline pipeline VKT_GUARDED_BY(mtx);
+    std::vector<vk::Image> images VKT_GUARDED_BY(mtx);
+    std::vector<OwnedImageView> imageViews VKT_GUARDED_BY(mtx);
 
-    HudTexture textures[kTextures]{};
-    uint32_t activeTex = 0;
-    int32_t hudOffsetX = 0;
-    int32_t hudOffsetY = 0;
-    uint64_t lastUploadedSeq = 0;
+    std::array<HudTexture, kTextures> textures VKT_GUARDED_BY(mtx){};
+    uint32_t activeTex VKT_GUARDED_BY(mtx) = 0;
+    int32_t hudOffsetX VKT_GUARDED_BY(mtx) = 0;
+    int32_t hudOffsetY VKT_GUARDED_BY(mtx) = 0;
+    uint64_t lastUploadedSeq VKT_GUARDED_BY(mtx) = 0;
 
-    VkSemaphore timelineSem = VK_NULL_HANDLE;
-    uint64_t timelineCounter = 0;
-    uint32_t cmdQueueFamily = UINT32_MAX;
-    VkCommandPool cmdPool = VK_NULL_HANDLE;
-    HudFrameSlot slots[kSlots]{};
-    uint32_t slotIndex = 0;
+    OwnedSemaphore timelineSem VKT_GUARDED_BY(mtx);
+    uint64_t timelineCounter VKT_GUARDED_BY(mtx) = 0;
+    std::optional<uint32_t> cmdQueueFamily VKT_GUARDED_BY(mtx);
+    OwnedCommandPool cmdPool VKT_GUARDED_BY(mtx);
+    std::array<HudFrameSlot, kSlots> slots VKT_GUARDED_BY(mtx){};
+    uint32_t slotIndex VKT_GUARDED_BY(mtx) = 0;
 };
 
 struct HudDeviceState {
+    struct PipelineLock {};
+
     std::atomic<bool> supported{false};
-    bool pipelineReady = false;
     VkPhysicalDeviceMemoryProperties memProps{};
 
     // Device-wide HUD pipeline primitives (lazily initialized on first HUD swapchain).
-    VkShaderModule vertMod = VK_NULL_HANDLE;
-    VkShaderModule fragMod = VK_NULL_HANDLE;
-    VkDescriptorSetLayout descSetLayout = VK_NULL_HANDLE;
-    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+    TaggedMutex<PipelineLock> pipelineMtx;
+    bool pipelineReady VKT_GUARDED_BY(pipelineMtx) = false;
+    OwnedShaderModule vertMod VKT_GUARDED_BY(pipelineMtx);
+    OwnedShaderModule fragMod VKT_GUARDED_BY(pipelineMtx);
+    OwnedDescSetLayout descSetLayout VKT_GUARDED_BY(pipelineMtx);
+    OwnedPipelineLayout pipelineLayout VKT_GUARDED_BY(pipelineMtx);
 
     HudRenderThread renderThread;
     HudInput* input = nullptr;
@@ -86,22 +95,22 @@ struct HudDeviceState {
 
     // Present-to-present frametime window used when the frame pacer is inactive.
     static constexpr uint32_t kFrametimeWindow = 64;
-    std::mutex metricsMtx;
-    uint64_t lastPresentNs = 0;
-    RollingRing<float, kFrametimeWindow> frametimeRing;
-    uint64_t lastMetricsPushNs = 0;
-
-    std::mutex mtx;
-    std::unordered_map<uint64_t, std::shared_ptr<HudSwapchainState>> swapchains;
+    struct FrametimeMetrics {
+        MonoTime lastPresent{};
+        RollingRing<Nanos, kFrametimeWindow> frametimeRing;
+        MonoTime lastMetricsPush{};
+    };
+    Guarded<FrametimeMetrics> metrics;
+    Guarded<HandleMap<SwapchainKey, std::shared_ptr<HudSwapchainState>>> swapchains;
 };
 
-void hudDeviceInit(DeviceState* ds, LayerInstance* li);
-void hudDeviceDestroy(DeviceState* ds);
-void hudPatchSwapchainUsage(DeviceState* ds, LayerInstance* li, VkSwapchainCreateInfoKHR& ci);
-void hudSwapchainCreate(DeviceState* ds, LayerInstance* li, const VkSwapchainCreateInfoKHR* ci,
+void hudDeviceInit(DeviceState& ds, LayerInstance& li);
+void hudDeviceDestroy(DeviceState& ds);
+void hudPatchSwapchainUsage(DeviceState& ds, LayerInstance* li, VkSwapchainCreateInfoKHR& ci);
+void hudSwapchainCreate(DeviceState& ds, LayerInstance* li, const VkSwapchainCreateInfoKHR* ci,
                         VkSwapchainKHR swapchain);
-void hudSwapchainDestroy(DeviceState* ds, VkSwapchainKHR swapchain);
-VkSemaphore hudCompositePresent(DeviceState* ds, VkQueue queue, uint32_t queueFamily,
+void hudSwapchainDestroy(DeviceState& ds, VkSwapchainKHR swapchain);
+VkSemaphore hudCompositePresent(DeviceState& ds, VkQueue queue, uint32_t queueFamily,
                                 const VkPresentInfoKHR* pPresentInfo);
 
 } // namespace vktuning

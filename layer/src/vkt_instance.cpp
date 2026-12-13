@@ -3,25 +3,28 @@
 
 #include <algorithm>
 #include <atomic>
-#include <mutex>
+#include <ranges>
 #include <shared_mutex>
 #include <vector>
 
-#include "vkt_util.h"
+#include "vkt_util_containers.h"
+#include "vkt_util_lock.h"
+#include "vkt_util_vk.h"
 
 namespace vktuning {
 
 namespace {
 
-std::shared_mutex g_instanceMtx;
-std::vector<std::unique_ptr<LayerInstance>> g_instances;
+struct InstancesLock {};
+TaggedMutex<InstancesLock, std::shared_mutex> g_instanceMtx;
+std::vector<std::unique_ptr<LayerInstance>> g_instances VKT_GUARDED_BY(g_instanceMtx);
 
 struct DeviceSlot {
     std::atomic<DeviceState*> ds{nullptr};
 };
 
-HandleRegistry<DeviceSlot, 64>& devRegistry() {
-    static HandleRegistry<DeviceSlot, 64> reg;
+HandleRegistry<DeviceKey, DeviceSlot, 64>& devRegistry() {
+    static HandleRegistry<DeviceKey, DeviceSlot, 64> reg;
     return reg;
 }
 
@@ -29,8 +32,8 @@ struct PhysSlot {
     std::atomic<LayerInstance*> li{nullptr};
 };
 
-HandleRegistry<PhysSlot, 32>& physRegistry() {
-    static HandleRegistry<PhysSlot, 32> reg;
+HandleRegistry<PhysDeviceKey, PhysSlot, 32>& physRegistry() {
+    static HandleRegistry<PhysDeviceKey, PhysSlot, 32> reg;
     return reg;
 }
 
@@ -51,36 +54,36 @@ void unregisterDevice(VkDevice device) {
                            [](DeviceSlot& s) { s.ds.store(nullptr, std::memory_order_relaxed); });
 }
 
-LayerInstance* findInstanceLocked(VkInstance instance) {
+LayerInstance* findInstanceLocked(VkInstance instance) VKT_REQUIRES_SHARED(g_instanceMtx) {
     if (instance == VK_NULL_HANDLE)
         return g_instances.empty() ? nullptr : g_instances.front().get();
-    auto it = std::find_if(g_instances.begin(), g_instances.end(),
-                           [&](const auto& li) { return li->instance == instance; });
+    auto it =
+        std::ranges::find_if(g_instances, [&](const auto& li) { return li->instance == instance; });
     return it == g_instances.end() ? nullptr : it->get();
 }
 
 } // namespace
 
 void linkInstance(std::unique_ptr<LayerInstance> li) {
-    std::unique_lock<std::shared_mutex> lk(g_instanceMtx);
+    TaggedLock lk(g_instanceMtx);
     g_instances.push_back(std::move(li));
 }
 
 std::unique_ptr<LayerInstance> unlinkInstance(VkInstance instance) {
     std::unique_ptr<LayerInstance> out;
     {
-        std::unique_lock<std::shared_mutex> lk(g_instanceMtx);
-        auto it = std::find_if(g_instances.begin(), g_instances.end(),
-                               [&](const auto& li) { return li->instance == instance; });
+        TaggedLock lk(g_instanceMtx);
+        auto it = std::ranges::find_if(g_instances,
+                                       [&](const auto& li) { return li->instance == instance; });
         if (it == g_instances.end()) return nullptr;
         out = std::move(*it);
         g_instances.erase(it);
     }
-    for (const DevicePtr& d : out->devices)
+    for (const DevicePtr& d : *out->devices.lock())
         unregisterDevice(d->device);
     LayerInstance* rawLi = out.get();
     physRegistry().eraseIf(
-        [rawLi](uint64_t, const PhysSlot& s) {
+        [rawLi](PhysDeviceKey, const PhysSlot& s) {
             return s.li.load(std::memory_order_relaxed) == rawLi;
         },
         [](PhysSlot& s) { s.li.store(nullptr, std::memory_order_relaxed); });
@@ -89,44 +92,36 @@ std::unique_ptr<LayerInstance> unlinkInstance(VkInstance instance) {
 
 LayerInstance* findInstance(VkInstance instance) {
     if (instance == VK_NULL_HANDLE) return nullptr;
-    std::shared_lock<std::shared_mutex> lk(g_instanceMtx);
+    TaggedSharedLock lk(g_instanceMtx);
     return findInstanceLocked(instance);
 }
 
-PFN_vkGetInstanceProcAddr nextGIPAFor(VkInstance instance) {
-    std::shared_lock<std::shared_mutex> lk(g_instanceMtx);
+InstanceDispatch instanceDispatchFor(VkInstance instance) {
+    TaggedSharedLock lk(g_instanceMtx);
     const LayerInstance* li = findInstanceLocked(instance);
-    return li ? li->nextGIPA : nullptr;
+    if (!li) return {};
+    return {li->nextGIPA, li->nextPDPA, li->cfg.anyEnabled()};
 }
 
-PFN_GetPhysicalDeviceProcAddr nextPDPAFor(VkInstance instance) {
-    std::shared_lock<std::shared_mutex> lk(g_instanceMtx);
-    const LayerInstance* li = findInstanceLocked(instance);
-    return li ? li->nextPDPA : nullptr;
-}
-
-void addDevice(LayerInstance* li, DevicePtr ds) {
-    if (!li || !ds) return;
+void addDevice(LayerInstance& li, DevicePtr ds) {
+    if (!ds) return;
     VkDevice handle = ds->device;
     DeviceState* raw = ds.get();
-    {
-        std::lock_guard<std::mutex> lk(li->mtx);
-        li->devices.push_back(std::move(ds));
-    }
+    li.devices.lock()->push_back(std::move(ds));
     registerDevice(handle, raw);
 }
 
 DevicePtr takeDevice(VkDevice device) {
     if (device == VK_NULL_HANDLE) return nullptr;
     unregisterDevice(device);
-    std::shared_lock<std::shared_mutex> ilk(g_instanceMtx);
+    TaggedSharedLock ilk(g_instanceMtx);
     for (const auto& li : g_instances) {
-        std::lock_guard<std::mutex> dlk(li->mtx);
-        auto it = std::find_if(li->devices.begin(), li->devices.end(),
-                               [&](const DevicePtr& owned) { return owned->device == device; });
-        if (it == li->devices.end()) continue;
+        auto devs = li->devices.lock();
+        auto it = std::ranges::find_if(
+            *devs, [&](const DevicePtr& owned) { return owned->device == device; });
+        if (it == devs->end()) continue;
         DevicePtr owned = std::move(*it);
-        li->devices.erase(it);
+        devs->erase(it);
         return owned;
     }
     return nullptr;
@@ -135,22 +130,25 @@ DevicePtr takeDevice(VkDevice device) {
 DeviceState* findDevice(VkDevice device) {
     if (device == VK_NULL_HANDLE) return nullptr;
     DeviceState* out = nullptr;
-    devRegistry().find(keyOf(device), [&](const DeviceSlot& s) {
-        out = s.ds.load(std::memory_order_relaxed);
-        return true;
-    });
-    return out;
+    return devRegistry().find(keyOf(device),
+                              [&](const DeviceSlot& s) {
+                                  out = s.ds.load(std::memory_order_relaxed);
+                                  return out != nullptr;
+                              })
+               ? out
+               : nullptr;
 }
 
-void registerPhysicalDevice(VkPhysicalDevice physicalDevice, LayerInstance* li) {
-    if (physicalDevice == VK_NULL_HANDLE || !li) return;
+void registerPhysicalDevice(VkPhysicalDevice physicalDevice, LayerInstance& li) {
+    if (physicalDevice == VK_NULL_HANDLE) return;
+    LayerInstance* raw = &li;
     physRegistry().insert(
         keyOf(physicalDevice),
-        [li](PhysSlot& s) {
-            s.li.store(li, std::memory_order_relaxed);
+        [raw](PhysSlot& s) {
+            s.li.store(raw, std::memory_order_relaxed);
             return true;
         },
-        [li](PhysSlot& s) { s.li.store(li, std::memory_order_relaxed); });
+        [raw](PhysSlot& s) { s.li.store(raw, std::memory_order_relaxed); });
 }
 
 LayerInstance* instanceOfPhysicalDevice(VkPhysicalDevice physicalDevice) {
@@ -162,18 +160,16 @@ LayerInstance* instanceOfPhysicalDevice(VkPhysicalDevice physicalDevice) {
         }))
         return cached;
 
-    std::shared_lock<std::shared_mutex> ilk(g_instanceMtx);
+    TaggedSharedLock ilk(g_instanceMtx);
     for (const auto& li : g_instances) {
         auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
             li->nextGIPA(li->instance, "vkEnumeratePhysicalDevices"));
-        std::vector<VkPhysicalDevice> found;
-        if (!enumerate ||
-            !vkEnumerate(
-                [&](uint32_t* n, VkPhysicalDevice* p) { return enumerate(li->instance, n, p); },
-                &found))
-            continue;
-        if (std::find(found.begin(), found.end(), physicalDevice) != found.end()) {
-            registerPhysicalDevice(physicalDevice, li.get());
+        if (!enumerate) continue;
+        const auto found = vkEnumerate<VkPhysicalDevice>(
+            [&](uint32_t* n, VkPhysicalDevice* p) { return enumerate(li->instance, n, p); });
+        if (!found) continue;
+        if (std::ranges::contains(*found, physicalDevice)) {
+            registerPhysicalDevice(physicalDevice, *li);
             return li.get();
         }
     }

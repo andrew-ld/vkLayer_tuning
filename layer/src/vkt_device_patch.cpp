@@ -12,23 +12,22 @@ namespace vktuning {
 
 namespace {
 
-bool physSupportsHudHostImageCopy(LayerInstance* li, VkPhysicalDevice phys) {
-    if (!li || !li->GetPhysicalDeviceProperties2) return false;
+bool physSupportsHudHostImageCopy(LayerInstance& li, VkPhysicalDevice phys) {
+    if (!li.drv.GetPhysicalDeviceProperties2) return false;
     VkPhysicalDeviceHostImageCopyProperties hicProps{};
     hicProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES;
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &hicProps;
-    li->GetPhysicalDeviceProperties2(phys, &props2);
+    li.drv.GetPhysicalDeviceProperties2(phys, &props2);
     if (hicProps.copyDstLayoutCount == 0) return false;
 
     std::vector<VkImageLayout> dstLayouts(hicProps.copyDstLayoutCount);
     hicProps.copySrcLayoutCount = 0;
     hicProps.pCopySrcLayouts = nullptr;
     hicProps.pCopyDstLayouts = dstLayouts.data();
-    li->GetPhysicalDeviceProperties2(phys, &props2);
-    return std::find(dstLayouts.begin(), dstLayouts.end(),
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) != dstLayouts.end();
+    li.drv.GetPhysicalDeviceProperties2(phys, &props2);
+    return std::ranges::contains(dstLayouts, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 } // namespace
@@ -42,23 +41,25 @@ void DeviceCreatePatch::ensureExt(const char* extName) {
     if (exts_.ensure(extName)) modified_ = true;
 }
 
-bool DeviceCreatePatch::hasDeviceExt(LayerInstance* li, VkPhysicalDevice phys, const char* name) {
+bool DeviceCreatePatch::hasDeviceExt(LayerInstance& li, VkPhysicalDevice phys, const char* name) {
     if (!availExtsLoaded_) {
         availExtsLoaded_ = true;
-        if (li && li->EnumerateDeviceExtensionProperties) {
-            vkEnumerate(
-                [&](uint32_t* n, VkExtensionProperties* p) {
-                    return li->EnumerateDeviceExtensionProperties(phys, nullptr, n, p);
-                },
-                &availExts_);
+        if (li.drv.EnumerateDeviceExtensionProperties) {
+            if (auto exts =
+                    vkEnumerate<VkExtensionProperties>([&](uint32_t* n, VkExtensionProperties* p) {
+                        return li.drv.EnumerateDeviceExtensionProperties(phys, nullptr, n, p);
+                    })) {
+                availExts_ = std::move(*exts);
+            }
         }
     }
     return hasExtProp(availExts_, name);
 }
 
-bool DeviceCreatePatch::hasAppOrDeviceExt(LayerInstance* li, VkPhysicalDevice phys,
+bool DeviceCreatePatch::hasAppOrDeviceExt(LayerInstance& li, VkPhysicalDevice phys,
                                           const VkDeviceCreateInfo* origCi, const char* name) {
-    return hasExtName(origCi->ppEnabledExtensionNames, origCi->enabledExtensionCount, name) ||
+    return hasExtName(extSpan(origCi->ppEnabledExtensionNames, origCi->enabledExtensionCount),
+                      name) ||
            hasDeviceExt(li, phys, name);
 }
 
@@ -71,7 +72,7 @@ bool DeviceCreatePatch::enableOnAppStruct(const VkBool32* field, bool supported)
     return true;
 }
 
-template <typename QueryT>
+template <VkStruct QueryT>
 bool DeviceCreatePatch::ensureSingleFeature(PFN_vkGetPhysicalDeviceFeatures2 getFeat2,
                                             VkPhysicalDevice phys, VkStructureType sType,
                                             const QueryT* appStruct, VkBool32 QueryT::* member,
@@ -90,7 +91,7 @@ bool DeviceCreatePatch::ensureSingleFeature(PFN_vkGetPhysicalDeviceFeatures2 get
     return true;
 }
 
-template <typename QueryT, typename AggStructT>
+template <VkStruct QueryT, VkStruct AggStructT>
 bool DeviceCreatePatch::ensureCoreFeature(PFN_vkGetPhysicalDeviceFeatures2 getFeat2,
                                           VkPhysicalDevice phys, VkStructureType sType,
                                           const AggStructT* aggStruct,
@@ -105,7 +106,7 @@ bool DeviceCreatePatch::ensureCoreFeature(PFN_vkGetPhysicalDeviceFeatures2 getFe
     return ensureSingleFeature(getFeat2, phys, sType, indStruct, member, injectStorage);
 }
 
-void DeviceCreatePatch::patchPageableMemory(LayerInstance* li, VkPhysicalDevice phys,
+void DeviceCreatePatch::patchPageableMemory(LayerInstance& li, VkPhysicalDevice phys,
                                             PFN_vkGetPhysicalDeviceFeatures2 getFeat2,
                                             const VkDeviceCreateInfo* origCi) {
     const auto* appPageableFeat = findPNext<VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>(
@@ -174,12 +175,12 @@ void DeviceCreatePatch::patchPacer(PFN_vkGetPhysicalDeviceFeatures2 getFeat2, Vk
     pacerEligible = true;
 }
 
-void DeviceCreatePatch::patchHud(LayerInstance* li, VkPhysicalDevice phys,
+void DeviceCreatePatch::patchHud(LayerInstance& li, VkPhysicalDevice phys,
                                  PFN_vkGetPhysicalDeviceFeatures2 getFeat2,
                                  const VkDeviceCreateInfo* origCi,
                                  const VkPhysicalDeviceVulkan13Features* appVk13Feat,
                                  const VkPhysicalDeviceVulkan14Features* appVk14Feat,
-                                 bool hasHicExt, bool canUseHic) {
+                                 HicSource hicSource) {
     const auto* appDynRenderFeat = findPNext<VkPhysicalDeviceDynamicRenderingFeatures>(
         origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES);
     dynamicRenderingEnabled = ensureCoreFeature(
@@ -201,7 +202,7 @@ void DeviceCreatePatch::patchHud(LayerInstance* li, VkPhysicalDevice phys,
             hostImageCopyEnabled = enableOnAppStruct(&appVk14Feat->hostImageCopy, true);
             pushDescriptorEnabled = enableOnAppStruct(&appVk14Feat->pushDescriptor, true);
         }
-    } else if (canUseHic &&
+    } else if (hicSource != HicSource::Unavailable &&
                hasAppOrDeviceExt(li, phys, origCi, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
         const auto* appHicFeat = findPNext<VkPhysicalDeviceHostImageCopyFeatures>(
             origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES);
@@ -209,7 +210,7 @@ void DeviceCreatePatch::patchHud(LayerInstance* li, VkPhysicalDevice phys,
             getFeat2, phys, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES, appHicFeat,
             &VkPhysicalDeviceHostImageCopyFeatures::hostImageCopy, injectHostImageCopy_);
         if (hostImageCopyEnabled) {
-            if (hasHicExt) ensureExt(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
+            if (hicSource == HicSource::Extension) ensureExt(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
             ensureExt(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
             pushDescriptorEnabled = true;
         }
@@ -218,7 +219,7 @@ void DeviceCreatePatch::patchHud(LayerInstance* li, VkPhysicalDevice phys,
     hudEligible = dynamicRenderingEnabled && hostImageCopyEnabled && pushDescriptorEnabled;
 }
 
-const VkDeviceCreateInfo* DeviceCreatePatch::prepare(LayerInstance* li, VkPhysicalDevice phys,
+const VkDeviceCreateInfo* DeviceCreatePatch::prepare(LayerInstance& li, VkPhysicalDevice phys,
                                                      uint32_t physApiVersion,
                                                      const VkDeviceCreateInfo* origCi,
                                                      const Config& devCfg, bool hasSwapchainExt) {
@@ -234,7 +235,7 @@ const VkDeviceCreateInfo* DeviceCreatePatch::prepare(LayerInstance* li, VkPhysic
     injectPageable_.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
 
-    exts_.init(origCi->ppEnabledExtensionNames, origCi->enabledExtensionCount, 8);
+    exts_.init(extSpan(origCi->ppEnabledExtensionNames, origCi->enabledExtensionCount), 8);
 
     const auto* appVk12Feat = findPNext<VkPhysicalDeviceVulkan12Features>(
         origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
@@ -246,29 +247,29 @@ const VkDeviceCreateInfo* DeviceCreatePatch::prepare(LayerInstance* li, VkPhysic
         origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
     const auto* appSync2Feat = findPNext<VkPhysicalDeviceSynchronization2Features>(
         origCi->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES);
-    const PFN_vkGetPhysicalDeviceFeatures2 getFeat2 = li ? li->GetPhysicalDeviceFeatures2 : nullptr;
+    const PFN_vkGetPhysicalDeviceFeatures2 getFeat2 = li.drv.GetPhysicalDeviceFeatures2;
 
-    const bool api13 =
-        li && li->apiVersion >= VK_API_VERSION_1_3 && physApiVersion >= VK_API_VERSION_1_3;
-    const bool api14 =
-        li && li->apiVersion >= VK_API_VERSION_1_4 && physApiVersion >= VK_API_VERSION_1_4;
-    const bool hudBaseOk = api13 && devCfg.hudEnabled && hasSwapchainExt;
+    const bool api13 = li.apiVersion >= VK_API_VERSION_1_3 && physApiVersion >= VK_API_VERSION_1_3;
+    const bool api14 = li.apiVersion >= VK_API_VERSION_1_4 && physApiVersion >= VK_API_VERSION_1_4;
+    const bool hudBaseOk = api13 && devCfg.hud.enabled && hasSwapchainExt;
     const bool hasHicExt =
         hudBaseOk && hasAppOrDeviceExt(li, phys, origCi, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
-    const bool canUseHic = hasHicExt || api14;
-    hicLayoutSupported = hudBaseOk && canUseHic && physSupportsHudHostImageCopy(li, phys);
+    const HicSource hicSource =
+        hasHicExt ? HicSource::Extension : (api14 ? HicSource::Core14 : HicSource::Unavailable);
+    hicLayoutSupported =
+        hudBaseOk && hicSource != HicSource::Unavailable && physSupportsHudHostImageCopy(li, phys);
     const bool wantHud = hicLayoutSupported;
-    const bool wantPacer = devCfg.paceEnabled && hasSwapchainExt && pacerPhysSupported(li, phys);
+    const bool wantPacer = devCfg.pacer.enabled && hasSwapchainExt && pacerPhysSupported(li, phys);
 
     // Shared core Vulkan 1.2 timelineSemaphore (SafetyClock + HUD).
-    if (devCfg.enabled || wantHud) {
+    if (devCfg.sparse.enabled || wantHud) {
         timelineEnabled = ensureCoreFeature(
             getFeat2, phys, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
             appVk12Feat, &VkPhysicalDeviceVulkan12Features::timelineSemaphore, appTlFeat,
             &VkPhysicalDeviceTimelineSemaphoreFeatures::timelineSemaphore, injectTimeline_);
     }
 
-    if (devCfg.enabled) patchPageableMemory(li, phys, getFeat2, origCi);
+    if (devCfg.sparse.enabled) patchPageableMemory(li, phys, getFeat2, origCi);
 
     // Shared core Vulkan 1.3 synchronization2 (frame pacer + HUD).
     if (wantPacer || wantHud) {
@@ -280,7 +281,7 @@ const VkDeviceCreateInfo* DeviceCreatePatch::prepare(LayerInstance* li, VkPhysic
 
     if (wantPacer) patchPacer(getFeat2, phys, origCi, appVk12Feat);
     if (wantHud && timelineEnabled && sync2Enabled && getFeat2)
-        patchHud(li, phys, getFeat2, origCi, appVk13Feat, appVk14Feat, hasHicExt, canUseHic);
+        patchHud(li, phys, getFeat2, origCi, appVk13Feat, appVk14Feat, hicSource);
 
     if (!modified_) return origCi;
     exts_.applyTo(modifiedCi_);

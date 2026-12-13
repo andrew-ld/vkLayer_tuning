@@ -30,9 +30,10 @@ public:
     DeviceCreatePatch& operator=(const DeviceCreatePatch&) = delete;
     ~DeviceCreatePatch();
 
-    const VkDeviceCreateInfo* prepare(LayerInstance* li, VkPhysicalDevice phys,
-                                      uint32_t physApiVersion, const VkDeviceCreateInfo* origCi,
-                                      const Config& devCfg, bool hasSwapchainExt);
+    [[nodiscard]] const VkDeviceCreateInfo* prepare(LayerInstance& li, VkPhysicalDevice phys,
+                                                    uint32_t physApiVersion,
+                                                    const VkDeviceCreateInfo* origCi,
+                                                    const Config& devCfg, bool hasSwapchainExt);
 
 private:
     struct PatchedBool {
@@ -41,38 +42,39 @@ private:
     };
 
     void ensureExt(const char* extName);
-    bool hasDeviceExt(LayerInstance* li, VkPhysicalDevice phys, const char* name);
-    bool hasAppOrDeviceExt(LayerInstance* li, VkPhysicalDevice phys,
+    bool hasDeviceExt(LayerInstance& li, VkPhysicalDevice phys, const char* name);
+    bool hasAppOrDeviceExt(LayerInstance& li, VkPhysicalDevice phys,
                            const VkDeviceCreateInfo* origCi, const char* name);
     bool enableOnAppStruct(const VkBool32* field, bool supported);
 
-    template <typename FeatT> void prependFeature(FeatT& feat) {
+    template <VkStruct FeatT> void prependFeature(FeatT& feat) {
         prependPNext(modifiedCi_.pNext, feat);
         modified_ = true;
     }
 
-    template <typename QueryT>
+    template <VkStruct QueryT>
     bool ensureSingleFeature(PFN_vkGetPhysicalDeviceFeatures2 getFeat2, VkPhysicalDevice phys,
                              VkStructureType sType, const QueryT* appStruct,
                              VkBool32 QueryT::* member, QueryT& injectStorage);
 
-    template <typename QueryT, typename AggStructT>
+    template <VkStruct QueryT, VkStruct AggStructT>
     bool ensureCoreFeature(PFN_vkGetPhysicalDeviceFeatures2 getFeat2, VkPhysicalDevice phys,
                            VkStructureType sType, const AggStructT* aggStruct,
                            VkBool32 AggStructT::* aggMember, const QueryT* indStruct,
                            VkBool32 QueryT::* member, QueryT& injectStorage);
 
-    void patchPageableMemory(LayerInstance* li, VkPhysicalDevice phys,
+    void patchPageableMemory(LayerInstance& li, VkPhysicalDevice phys,
                              PFN_vkGetPhysicalDeviceFeatures2 getFeat2,
                              const VkDeviceCreateInfo* origCi);
     void patchPacer(PFN_vkGetPhysicalDeviceFeatures2 getFeat2, VkPhysicalDevice phys,
                     const VkDeviceCreateInfo* origCi,
                     const VkPhysicalDeviceVulkan12Features* appVk12Feat);
-    void patchHud(LayerInstance* li, VkPhysicalDevice phys,
+    enum class HicSource : uint8_t { Unavailable, Core14, Extension };
+
+    void patchHud(LayerInstance& li, VkPhysicalDevice phys,
                   PFN_vkGetPhysicalDeviceFeatures2 getFeat2, const VkDeviceCreateInfo* origCi,
                   const VkPhysicalDeviceVulkan13Features* appVk13Feat,
-                  const VkPhysicalDeviceVulkan14Features* appVk14Feat, bool hasHicExt,
-                  bool canUseHic);
+                  const VkPhysicalDeviceVulkan14Features* appVk14Feat, HicSource hicSource);
 
     VkDeviceCreateInfo modifiedCi_{};
     ExtListBuilder exts_;

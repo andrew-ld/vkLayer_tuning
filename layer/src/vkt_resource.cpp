@@ -2,9 +2,12 @@
 #include "vkt_device.h"
 
 #include <algorithm>
-#include <cstring>
+#include <array>
 #include <iterator>
 #include <memory>
+#include <ranges>
+#include <span>
+#include <utility>
 #include <vector>
 
 #include "vkt_constants.h"
@@ -28,12 +31,12 @@ bool identityIsObservable(const VkBufferCreateInfo* ci) {
 
 // Per Vulkan spec, queueFamilyIndexCount/pQueueFamilyIndices are ignored unless
 // sharingMode is VK_SHARING_MODE_CONCURRENT.
-void copyQueueFamilies(VkSharingMode mode, uint32_t count, const uint32_t* indices,
-                       uint32_t* storedCount, std::vector<uint32_t>& out) {
-    if (mode == VK_SHARING_MODE_CONCURRENT && count && indices)
-        out.assign(indices, indices + count);
+void copyQueueFamilies(VkSharingMode mode, std::span<const uint32_t> indices, uint32_t& storedCount,
+                       std::vector<uint32_t>& out) {
+    if (mode == VK_SHARING_MODE_CONCURRENT && !indices.empty())
+        out.assign(indices.begin(), indices.end());
     else
-        *storedCount = 0;
+        storedCount = 0;
 }
 
 ImageDesc makeImageDesc(const VkImageCreateInfo* ci) {
@@ -47,9 +50,9 @@ ImageDesc makeImageDesc(const VkImageCreateInfo* ci) {
             const auto* fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(p);
             if (fl->viewFormatCount && fl->pViewFormats) {
                 d.viewFormats.assign(fl->pViewFormats, fl->pViewFormats + fl->viewFormatCount);
-                std::sort(d.viewFormats.begin(), d.viewFormats.end());
-                d.viewFormats.erase(std::unique(d.viewFormats.begin(), d.viewFormats.end()),
-                                    d.viewFormats.end());
+                std::ranges::sort(d.viewFormats);
+                const auto dup = std::ranges::unique(d.viewFormats);
+                d.viewFormats.erase(dup.begin(), dup.end());
             }
         } else if (p->sType == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT) {
             const auto* cc = reinterpret_cast<const VkImageCompressionControlEXT*>(p);
@@ -66,25 +69,27 @@ ImageDesc makeImageDesc(const VkImageCreateInfo* ci) {
     // A resurrected image keeps its last layout, so only UNDEFINED is safe.
     d.cacheable = pNextCacheable && (ci->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) &&
                   !identityIsObservable(ci);
-    copyQueueFamilies(ci->sharingMode, ci->queueFamilyIndexCount, ci->pQueueFamilyIndices,
-                      &d.ci.queueFamilyIndexCount, d.queueFamilies);
+    const std::span<const uint32_t> qfSpan =
+        ci->pQueueFamilyIndices ? std::span(ci->pQueueFamilyIndices, ci->queueFamilyIndexCount)
+                                : std::span<const uint32_t>{};
+    copyQueueFamilies(ci->sharingMode, qfSpan, d.ci.queueFamilyIndexCount, d.queueFamilies);
     // Hash explicit fields rather than struct bytes to skip padding garbage.
-    const uint32_t key[15] = {uint32_t(ci->flags),
-                              uint32_t(ci->imageType),
-                              uint32_t(ci->format),
-                              ci->extent.width,
-                              ci->extent.height,
-                              ci->extent.depth,
-                              ci->mipLevels,
-                              ci->arrayLayers,
-                              uint32_t(ci->samples),
-                              uint32_t(ci->tiling),
-                              uint32_t(ci->usage),
-                              uint32_t(ci->sharingMode),
-                              uint32_t(ci->initialLayout),
-                              uint32_t(d.hasCompressionControl ? 1u : 0u),
-                              d.compressionFlags};
-    uint64_t h = hashBytes(kFnvHashSeed, key, sizeof(key));
+    const std::array<uint32_t, 15> key = {ci->flags,
+                                          static_cast<uint32_t>(ci->imageType),
+                                          static_cast<uint32_t>(ci->format),
+                                          ci->extent.width,
+                                          ci->extent.height,
+                                          ci->extent.depth,
+                                          ci->mipLevels,
+                                          ci->arrayLayers,
+                                          static_cast<uint32_t>(ci->samples),
+                                          static_cast<uint32_t>(ci->tiling),
+                                          ci->usage,
+                                          static_cast<uint32_t>(ci->sharingMode),
+                                          static_cast<uint32_t>(ci->initialLayout),
+                                          d.hasCompressionControl ? 1u : 0u,
+                                          d.compressionFlags};
+    uint64_t h = hashBytes(kFnvHashSeed, key.data(), sizeof(key));
     if (!d.queueFamilies.empty())
         h = hashBytes(h, d.queueFamilies.data(), d.queueFamilies.size() * sizeof(uint32_t));
     if (!d.viewFormats.empty())
@@ -101,7 +106,10 @@ bool sameImage(const ImageDesc& a, const ImageDesc& b) {
     const VkImageCreateInfo& x = a.ci;
     const VkImageCreateInfo& y = b.ci;
     if (x.flags != y.flags || x.imageType != y.imageType || x.format != y.format) return false;
-    if (std::memcmp(&x.extent, &y.extent, sizeof(VkExtent3D)) != 0) return false;
+    if (x.extent.width != y.extent.width || x.extent.height != y.extent.height ||
+        x.extent.depth != y.extent.depth) {
+        return false;
+    }
     if (x.mipLevels != y.mipLevels || x.arrayLayers != y.arrayLayers || x.samples != y.samples ||
         x.tiling != y.tiling || x.usage != y.usage || x.sharingMode != y.sharingMode ||
         x.initialLayout != y.initialLayout) {
@@ -131,12 +139,14 @@ BufferDesc makeBufferDesc(const VkBufferCreateInfo* ci) {
         }
     }
     d.cacheable = pNextCacheable && !identityIsObservable(ci);
-    copyQueueFamilies(ci->sharingMode, ci->queueFamilyIndexCount, ci->pQueueFamilyIndices,
-                      &d.ci.queueFamilyIndexCount, d.queueFamilies);
-    const uint32_t key[6] = {uint32_t(ci->flags),       uint32_t(ci->size),
-                             uint32_t(ci->size >> 32),  uint32_t(ci->usage),
-                             uint32_t(ci->sharingMode), d.bdaAlignment};
-    uint64_t h = hashBytes(kFnvHashSeed, key, sizeof(key));
+    const std::span<const uint32_t> qfSpan =
+        ci->pQueueFamilyIndices ? std::span(ci->pQueueFamilyIndices, ci->queueFamilyIndexCount)
+                                : std::span<const uint32_t>{};
+    copyQueueFamilies(ci->sharingMode, qfSpan, d.ci.queueFamilyIndexCount, d.queueFamilies);
+    const std::array<uint32_t, 6> key = {
+        ci->flags, static_cast<uint32_t>(ci->size),        static_cast<uint32_t>(ci->size >> 32u),
+        ci->usage, static_cast<uint32_t>(ci->sharingMode), d.bdaAlignment};
+    uint64_t h = hashBytes(kFnvHashSeed, key.data(), sizeof(key));
     if (!d.queueFamilies.empty())
         h = hashBytes(h, d.queueFamilies.data(), d.queueFamilies.size() * sizeof(uint32_t));
     d.hash = h;
@@ -151,280 +161,181 @@ bool sameBuffer(const BufferDesc& a, const BufferDesc& b) {
            a.queueFamilies == b.queueFamilies;
 }
 
-void destroyEvicted(DeviceState* ds, const std::vector<CachedRes>& evicted) {
-    for (const auto& c : evicted) {
-        if (c.isImage && c.image != VK_NULL_HANDLE)
-            ds->drv.DestroyImage(ds->device, c.image, nullptr);
-        else if (!c.isImage && c.buffer != VK_NULL_HANDLE)
-            ds->drv.DestroyBuffer(ds->device, c.buffer, nullptr);
-    }
+bool cacheFifoEntryLive(const DeviceState& ds, size_t slot, uint64_t seq) VKT_REQUIRES(ds.mtx) {
+    if (slot >= ds.res.cache.size()) return false;
+    const CachedRes& c = ds.res.cache[slot];
+    return c.seq == seq && c.live();
 }
 
-bool cacheFifoEntryLive(const DeviceState* ds, size_t slot, uint64_t seq) {
-    if (slot >= ds->cache.size()) return false;
-    const CachedRes& c = ds->cache[slot];
-    return c.seq == seq && (c.image != VK_NULL_HANDLE || c.buffer != VK_NULL_HANDLE);
-}
-
-void trimCacheFifoLocked(DeviceState* ds) {
-    while (!ds->cacheFifo.empty()) {
-        const auto [slot, seq] = ds->cacheFifo.front();
+void trimCacheFifoLocked(DeviceState& ds, LockProof<DeviceLock>) VKT_REQUIRES(ds.mtx) {
+    while (!ds.res.cacheFifo.empty()) {
+        const auto [slot, seq] = ds.res.cacheFifo.front();
         if (cacheFifoEntryLive(ds, slot, seq)) break;
-        ds->cacheFifo.pop_front();
+        ds.res.cacheFifo.pop_front();
     }
-    const size_t limit = size_t(ds->cfg.resourceCacheMax) * 2 + 64;
-    if (ds->cacheFifo.size() <= limit) return;
+    const size_t limit = static_cast<size_t>(ds.cfg.sparse.resourceCacheMax) * 2 + 64;
+    if (ds.res.cacheFifo.size() <= limit) return;
     std::deque<std::pair<size_t, uint64_t>> live;
-    std::copy_if(
-        ds->cacheFifo.begin(), ds->cacheFifo.end(), std::back_inserter(live),
-        [ds](const auto& entry) { return cacheFifoEntryLive(ds, entry.first, entry.second); });
-    ds->cacheFifo.swap(live);
+    std::ranges::copy_if(ds.res.cacheFifo, std::back_inserter(live),
+                         [&ds](const auto& entry) VKT_REQUIRES(ds.mtx) {
+                             return cacheFifoEntryLive(ds, entry.first, entry.second);
+                         });
+    ds.res.cacheFifo.swap(live);
 }
 
 // Retires an unmapped resource into the cache with FIFO eviction capped at resourceCacheMax.
-bool cacheRetireLocked(DeviceState* ds, CachedRes& e, std::vector<CachedRes>& evicted) {
-    if (ds->cfg.resourceCacheMax == 0) return false;
+bool cacheRetireLocked(DeviceState& ds, LockProof<DeviceLock> devProof, CachedRes& e,
+                       std::vector<CachedRes>& evicted) VKT_REQUIRES(ds.mtx) {
+    if (ds.cfg.sparse.resourceCacheMax == 0) return false;
 
-    const size_t live = ds->cache.size() - ds->cacheFree.size();
-    if (live >= ds->cfg.resourceCacheMax) {
-        size_t victim = ds->cache.size();
-        while (!ds->cacheFifo.empty()) {
-            const auto [slot, seq] = ds->cacheFifo.front();
-            ds->cacheFifo.pop_front();
+    auto& rc = ds.res;
+    const size_t live = rc.cache.size() - rc.cacheFree.size();
+    if (live >= ds.cfg.sparse.resourceCacheMax) {
+        size_t victim = rc.cache.size();
+        while (!rc.cacheFifo.empty()) {
+            const auto [slot, seq] = rc.cacheFifo.front();
+            rc.cacheFifo.pop_front();
             if (!cacheFifoEntryLive(ds, slot, seq)) continue;
             victim = slot;
             break;
         }
-        if (victim == ds->cache.size()) return false;
+        if (victim == rc.cache.size()) return false;
 
-        CachedRes& c = ds->cache[victim];
-        const uint64_t hash = c.isImage ? c.imageDesc.hash : c.bufferDesc.hash;
-        auto range = ds->cacheIndex.equal_range(hash);
+        CachedRes& c = rc.cache[victim];
+        const uint64_t hash = c.hash();
+        auto range = rc.cacheIndex.equal_range(hash);
         for (auto it = range.first; it != range.second; ++it) {
             if (it->second != victim) continue;
-            ds->cacheIndex.erase(it);
+            rc.cacheIndex.erase(it);
             break;
         }
         evicted.push_back(std::move(c));
         c = CachedRes{};
-        ds->cacheFree.push_back(victim);
+        rc.cacheFree.push_back(victim);
     }
 
-    trimCacheFifoLocked(ds);
-    e.seq = ++ds->nextCacheSeq;
+    trimCacheFifoLocked(ds, devProof);
+    e.seq = ++rc.nextCacheSeq;
     size_t slot;
-    if (!ds->cacheFree.empty()) {
-        slot = ds->cacheFree.back();
-        ds->cacheFree.pop_back();
-        ds->cache[slot] = std::move(e);
+    if (!rc.cacheFree.empty()) {
+        slot = rc.cacheFree.back();
+        rc.cacheFree.pop_back();
+        rc.cache[slot] = std::move(e);
     } else {
-        slot = ds->cache.size();
-        ds->cache.push_back(std::move(e));
+        slot = rc.cache.size();
+        rc.cache.push_back(std::move(e));
     }
-    const CachedRes& stored = ds->cache[slot];
-    ds->cacheIndex.emplace(stored.isImage ? stored.imageDesc.hash : stored.bufferDesc.hash, slot);
-    ds->cacheFifo.emplace_back(slot, stored.seq);
-    ds->stats.resDestroyDeferred++;
-    const uint64_t liveAfter = uint64_t(ds->cache.size() - ds->cacheFree.size());
-    ds->stats.resCached.store(liveAfter, std::memory_order_relaxed);
-    updateAtomicMax(ds->stats.resCachedPeak, liveAfter);
+    const CachedRes& stored = rc.cache[slot];
+    rc.cacheIndex.emplace(stored.hash(), slot);
+    rc.cacheFifo.emplace_back(slot, stored.seq);
+    ds.stats.resDestroyDeferred++;
+    const uint64_t liveAfter = rc.cache.size() - rc.cacheFree.size();
+    ds.stats.resCached.store(liveAfter, std::memory_order_relaxed);
+    updateAtomicMax(ds.stats.resCachedPeak, liveAfter);
     return true;
 }
 
-template <typename HandleT, typename DescMapT, typename MatchFn, typename TakeFn>
-bool tryResurrectCached(DeviceState* ds, uint64_t hash, DescMapT& descMap, MatchFn&& match,
-                        TakeFn&& takeHandleAndDesc, HandleT* out) {
-    std::lock_guard<std::mutex> lk(ds->mtx);
-    auto range = ds->cacheIndex.equal_range(hash);
+template <typename CachedT, VkHandle HandleT, typename DescMapT,
+          std::predicate<const CachedT&> MatchFn>
+[[nodiscard]] std::optional<HandleT> tryResurrectCached(DeviceState& ds, uint64_t hash,
+                                                        DescMapT ResourceCacheState::* descMember,
+                                                        MatchFn&& match) {
+    TaggedLock lk(ds.mtx);
+    auto& rc = ds.res;
+    auto& descMap = rc.*descMember;
+    auto range = rc.cacheIndex.equal_range(hash);
     for (auto it = range.first; it != range.second; ++it) {
-        CachedRes& c = ds->cache[it->second];
-        if (!match(c)) continue;
+        CachedRes& c = rc.cache[it->second];
+        auto* entry = std::get_if<CachedT>(&c.payload);
+        if (!entry || !entry->handle || !match(*entry)) continue;
         const size_t slot = it->second;
-        HandleT hit = VK_NULL_HANDLE;
-        takeHandleAndDesc(c, &hit, descMap);
-        ds->stats.resCreates++;
-        ds->stats.resCacheHits++;
+        const auto hit = static_cast<HandleT>(entry->handle.release());
+        descMap[keyOf(hit)] = std::move(entry->desc);
+        ds.stats.resCreates++;
+        ds.stats.resCacheHits++;
         c = CachedRes{};
-        ds->cacheIndex.erase(it);
-        ds->cacheFree.push_back(slot);
-        ds->stats.resCached.store(uint64_t(ds->cache.size() - ds->cacheFree.size()),
-                                  std::memory_order_relaxed);
-        *out = hit;
-        return true;
+        rc.cacheIndex.erase(it);
+        rc.cacheFree.push_back(slot);
+        ds.stats.resCached.store(rc.cache.size() - rc.cacheFree.size(), std::memory_order_relaxed);
+        return hit;
     }
-    return false;
+    return std::nullopt;
 }
 
-void queryImageSparseLayout(DeviceState* ds, VkImage image, ImageDesc* desc) {
-    if (ds->drv.GetImageMemoryRequirements) {
+void queryImageSparseLayout(DeviceState& ds, VkImage image, ImageDesc& desc) {
+    if (ds.drv.GetImageMemoryRequirements) {
         VkMemoryRequirements memReq{};
-        ds->drv.GetImageMemoryRequirements(ds->device, image, &memReq);
-        if (memReq.alignment != 0) desc->tileByteSize = memReq.alignment;
+        ds.drv.GetImageMemoryRequirements(ds.device, image, &memReq);
+        if (memReq.alignment != 0) desc.tileByteSize = memReq.alignment;
     }
     uint32_t count = 0;
-    ds->drv.GetImageSparseMemoryRequirements(ds->device, image, &count, nullptr);
+    ds.drv.GetImageSparseMemoryRequirements(ds.device, image, &count, nullptr);
     if (count == 0) return;
 
     constexpr uint32_t kStackReqs = 4;
-    VkSparseImageMemoryRequirements stackReqs[kStackReqs];
+    std::array<VkSparseImageMemoryRequirements, kStackReqs> stackReqs{};
     std::vector<VkSparseImageMemoryRequirements> heapReqs;
-    VkSparseImageMemoryRequirements* reqs = stackReqs;
+    VkSparseImageMemoryRequirements* reqs = stackReqs.data();
     if (count > kStackReqs) {
         heapReqs.resize(count);
         reqs = heapReqs.data();
     }
-    ds->drv.GetImageSparseMemoryRequirements(ds->device, image, &count, reqs);
+    ds.drv.GetImageSparseMemoryRequirements(ds.device, image, &count, reqs);
     uint32_t aspectEntries = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (reqs[i].formatProperties.aspectMask & VK_IMAGE_ASPECT_METADATA_BIT) continue;
+    auto nonMetadata =
+        std::span(reqs, count) | std::views::filter([](const VkSparseImageMemoryRequirements& req) {
+            return (req.formatProperties.aspectMask & VK_IMAGE_ASPECT_METADATA_BIT) == 0;
+        });
+    for (const auto& req : nonMetadata) {
         aspectEntries++;
         if (aspectEntries == 1) {
-            desc->gran = reqs[i].formatProperties.imageGranularity;
-            desc->aspectMask = reqs[i].formatProperties.aspectMask;
+            desc.gran = req.formatProperties.imageGranularity;
+            desc.aspectMask = req.formatProperties.aspectMask;
         }
     }
-    desc->trackable = (aspectEntries == 1) && desc->gran.width > 0 && desc->gran.height > 0 &&
-                      desc->gran.depth > 0;
+    desc.trackable =
+        (aspectEntries == 1) && desc.gran.width > 0 && desc.gran.height > 0 && desc.gran.depth > 0;
 }
 
-Tracker* publishTrackerLocked(DeviceState* ds, uint64_t handleKey, bool isImage,
-                              std::unique_ptr<Tracker> t) {
+template <typename KeyT>
+Tracker* publishTrackerLocked(DeviceState& ds, LockProof<DeviceLock> devProof, KeyT handleKey,
+                              std::unique_ptr<Tracker> t) VKT_REQUIRES(ds.mtx) {
     Tracker* raw = t.get();
     {
-        std::unique_lock<std::shared_mutex> tlk(ds->trackerMtx);
-        auto& map = isImage ? ds->imageTrackers : ds->bufferTrackers;
-        map[handleKey] = std::move(t);
+        TaggedLock tlk(ds.sparse.trackerMtx, devProof);
+        if constexpr (std::same_as<KeyT, ImageKey>)
+            ds.sparse.imageTrackers[handleKey] = std::move(t);
+        else
+            ds.sparse.bufferTrackers[handleKey] = std::move(t);
     }
-    ds->trackerById[raw->id] = raw;
+    ds.sparse.trackerById[raw->id] = raw;
     return raw;
 }
 
-template <typename HandleT, typename DescMapT, typename BusyMapT, typename FillCacheFn>
-bool destroyResourceLocked(DeviceState* ds, HandleT handle, bool isImage,
-                           const VkAllocationCallbacks* alloc, DescMapT& descMap,
-                           const BusyMapT& busyMap, std::vector<CachedRes>& evicted,
-                           std::vector<DeferredResDestroy>& resReady, FillCacheFn&& fillCache) {
-    std::lock_guard<std::mutex> lk(ds->mtx);
-    sweepPendingReleasesLocked(ds);
-    collectReadyResDestroysLocked(ds, resReady);
-
-    const uint64_t key = keyOf(handle);
-    bool found = false;
-    bool mapped = false;
-    typename DescMapT::mapped_type desc{};
-    auto it = descMap.find(key);
-    if (it != descMap.end()) {
-        found = true;
-        ds->stats.resDestroys++;
-        desc = std::move(it->second);
-        descMap.erase(it);
-        mapped = dropTracker(ds, key, isImage);
-    }
-
-    if (busyMap.count(key) != 0) {
-        // An in-flight releaseRetained bind still references this resource.
-        DeferredResDestroy d;
-        d.isImage = isImage;
-        if constexpr (std::is_same_v<HandleT, VkImage>)
-            d.image = handle;
-        else
-            d.buffer = handle;
-        d.hasAlloc = copyAlloc(alloc, &d.alloc);
-        ds->deferredResDestroys.push_back(d);
-        ds->deferredDestroyCount.store(uint32_t(ds->deferredResDestroys.size()),
-                                       std::memory_order_relaxed);
-        return false;
-    }
-
-    if (found && !mapped && alloc == nullptr && ds->cfg.resourceCache && desc.cacheable) {
-        CachedRes e;
-        fillCache(e, handle, std::move(desc));
-        if (cacheRetireLocked(ds, e, evicted)) return false;
-    }
-    return true;
-}
-
-} // namespace
-
-void collectReadyResDestroysLocked(DeviceState* ds, std::vector<DeferredResDestroy>& out) {
-    if (ds->deferredResDestroys.empty()) return;
-    compactVector(ds->deferredResDestroys, [&](const DeferredResDestroy& d) {
-        const bool busy = d.isImage ? (ds->releaseBusyImages.count(keyOf(d.image)) != 0)
-                                    : (ds->releaseBusyBuffers.count(keyOf(d.buffer)) != 0);
-        if (!busy) out.push_back(d);
-        return busy;
-    });
-    ds->deferredDestroyCount.store(uint32_t(ds->deferredResDestroys.size()),
-                                   std::memory_order_relaxed);
-}
-
-void destroyDeferredResources(DeviceState* ds, std::vector<DeferredResDestroy>& ready) {
-    if (ready.empty()) return;
-    for (const DeferredResDestroy& d : ready) {
-        const VkAllocationCallbacks* alloc = d.hasAlloc ? &d.alloc : nullptr;
-        if (d.isImage && d.image != VK_NULL_HANDLE)
-            ds->drv.DestroyImage(ds->device, d.image, alloc);
-        else if (!d.isImage && d.buffer != VK_NULL_HANDLE)
-            ds->drv.DestroyBuffer(ds->device, d.buffer, alloc);
-    }
-    ready.clear();
-}
-
-Tracker* bufferTracker(DeviceState* ds, VkBuffer buffer) {
-    const uint64_t key = keyOf(buffer);
-    auto it = ds->bufferTrackers.find(key);
-    if (it != ds->bufferTrackers.end()) return it->second.get();
-    auto dit = ds->buffers.find(key);
-    if (dit == ds->buffers.end()) {
-        ds->stats.resTrackerMissing++;
-        return nullptr;
-    }
-    auto t = std::make_unique<Tracker>();
-    t->id = ++ds->nextTrackerId;
-    t->deferUnbind = ds->cfg.deferUnbind;
-    t->setSink(ds);
-    const VkDeviceSize trackSize = dit->second.memSize ? dit->second.memSize : dit->second.ci.size;
-    t->initBuffer(buffer, trackSize, dit->second.alignment);
-    return publishTrackerLocked(ds, key, false, std::move(t));
-}
-
-Tracker* imageTracker(DeviceState* ds, VkImage image) {
-    const uint64_t key = keyOf(image);
-    auto it = ds->imageTrackers.find(key);
-    if (it != ds->imageTrackers.end()) return it->second.get();
-    auto dit = ds->images.find(key);
-    if (dit == ds->images.end()) {
-        ds->stats.resTrackerMissing++;
-        return nullptr;
-    }
-    const ImageDesc& d = dit->second;
-    auto t = std::make_unique<Tracker>();
-    t->id = ++ds->nextTrackerId;
-    t->deferUnbind = ds->cfg.deferUnbind;
-    t->setSink(ds);
-    t->initImage(image, d.ci.extent, d.ci.mipLevels, d.ci.arrayLayers, d.gran, d.aspectMask,
-                 d.trackable, d.tileByteSize);
-    return publishTrackerLocked(ds, key, true, std::move(t));
-}
-
-// Returns true while the resource still maps memory; such handles are destroyed
-// outright instead of cached with stale driver bindings.
-bool dropTracker(DeviceState* ds, uint64_t handle, bool isImage) {
+template <typename KeyT>
+bool dropTrackerImpl(DeviceState& ds, LockProof<DeviceLock> devProof, KeyT key)
+    VKT_REQUIRES(ds.mtx) {
     std::unique_ptr<Tracker> owned;
     {
-        std::unique_lock<std::shared_mutex> tlk(ds->trackerMtx);
-        auto& map = isImage ? ds->imageTrackers : ds->bufferTrackers;
-        auto it = map.find(handle);
-        if (it == map.end()) return false;
-        owned = std::move(it->second);
-        map.erase(it);
+        TaggedLock tlk(ds.sparse.trackerMtx, devProof);
+        auto takeFrom = [&](auto& map) {
+            auto it = map.find(key);
+            if (it == map.end()) return;
+            owned = std::move(it->second);
+            map.erase(it);
+        };
+        if constexpr (std::same_as<KeyT, ImageKey>)
+            takeFrom(ds.sparse.imageTrackers);
+        else
+            takeFrom(ds.sparse.bufferTrackers);
+        if (!owned) return false;
     }
-    const uint64_t id = owned->id;
-    ds->trackerById.erase(id);
+    const TrackerId id = owned->id;
+    ds.sparse.trackerById.erase(id);
     bool mapped = false;
     VkDeviceSize trackerRetained = 0;
     {
-        std::lock_guard<SpinLock> tlk(owned->mtx);
+        TaggedLock rlk(owned->mtx, devProof);
         mapped = owned->hasLivePages();
         trackerRetained = owned->retainedBytes;
         owned->releaseMemRefs();
@@ -433,125 +344,236 @@ bool dropTracker(DeviceState* ds, uint64_t handle, bool isImage) {
 
     if (trackerRetained == 0) return mapped;
 
-    ds->retainedBytes = subSat(ds->retainedBytes, trackerRetained);
-    ds->retainedBytesAtomic.store(ds->retainedBytes, std::memory_order_relaxed);
-    compactVector(ds->retained, [id](const RetainedRange& r) { return r.trackerId != id; });
+    ds.sparse.retainedBytes = subSat(ds.sparse.retainedBytes, trackerRetained);
+    ds.sparse.retainedBytesAtomic.store(ds.sparse.retainedBytes, std::memory_order_relaxed);
+    compactVector(ds.sparse.retained, [id](const RetainedRange& r) { return r.trackerId != id; });
     return mapped;
 }
 
-VkResult dCreateImage(DeviceState* ds, const VkImageCreateInfo* ci,
-                      const VkAllocationCallbacks* alloc, VkImage* out) {
-    constexpr VkImageCreateFlags kSparseMask = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                                               VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-                                               VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
-    if (!ds->cfg.enabled || !ci || (ci->flags & kSparseMask) == 0)
-        return ds->drv.CreateImage(ds->device, ci, alloc, out);
+template <typename CachedT, VkHandle HandleT, typename DescMapT, typename BusyMapT>
+[[nodiscard]] bool
+destroyResourceLocked(DeviceState& ds, HandleT handle, const VkAllocationCallbacks* alloc,
+                      DescMapT ResourceCacheState::* descMember, const BusyMapT& busyMap,
+                      std::vector<CachedRes>& evicted, std::vector<DeferredResDestroy>& resReady) {
+    TaggedLock lk(ds.mtx);
+    sweepPendingReleasesLocked(ds, lk.proof());
+    collectReadyResDestroysLocked(ds, lk.proof(), resReady);
 
-    ImageDesc desc = makeImageDesc(ci);
-    if (ds->cfg.resourceCache && desc.cacheable && alloc == nullptr &&
-        tryResurrectCached(
-            ds, desc.hash, ds->images,
-            [&](const CachedRes& c) {
-                return c.isImage && c.image != VK_NULL_HANDLE && sameImage(c.imageDesc, desc);
-            },
-            [](CachedRes& c, VkImage* hit, auto& map) {
-                *hit = c.image;
-                map[keyOf(*hit)] = std::move(c.imageDesc);
-            },
-            out)) {
-        return VK_SUCCESS;
+    const auto key = keyOf(handle);
+    bool found = false;
+    bool mapped = false;
+    typename DescMapT::mapped_type desc{};
+    auto& descMap = ds.res.*descMember;
+    auto it = descMap.find(key);
+    if (it != descMap.end()) {
+        found = true;
+        ds.stats.resDestroys++;
+        desc = std::move(it->second);
+        descMap.erase(it);
+        mapped = dropTracker(ds, lk.proof(), key);
     }
 
-    const VkResult r = ds->drv.CreateImage(ds->device, ci, alloc, out);
+    if (busyMap.contains(key)) {
+        // An in-flight releaseRetained bind still references this resource.
+        using VkHppHandleT =
+            std::conditional_t<std::same_as<HandleT, VkImage>, vk::Image, vk::Buffer>;
+        ds.res.deferredDestroys.emplace_back(AllocOwnedHandle<VkHppHandleT>{
+            ds.vkDevice(), ds.vkDisp, VkHppHandleT{handle}, copyVkAlloc(alloc)});
+        ds.deferredDestroyCount.store(static_cast<uint32_t>(ds.res.deferredDestroys.size()),
+                                      std::memory_order_relaxed);
+        return false;
+    }
+
+    if (found && !mapped && alloc == nullptr && ds.cfg.sparse.resourceCache &&
+        ds.cfg.sparse.resourceCacheMax > 0 && desc.cacheable) {
+        using VkHppHandleT =
+            std::conditional_t<std::same_as<HandleT, VkImage>, vk::Image, vk::Buffer>;
+        CachedRes e;
+        e.payload.template emplace<CachedT>(
+            CachedT{adoptOwned(ds.vkDevice(), ds.vkDisp, VkHppHandleT{handle}), std::move(desc)});
+        if (cacheRetireLocked(ds, lk.proof(), e, evicted)) return false;
+        std::get<CachedT>(e.payload).handle.release();
+    }
+    return true;
+}
+
+} // namespace
+
+void collectReadyResDestroysLocked(DeviceState& ds, LockProof<DeviceLock>,
+                                   std::vector<DeferredResDestroy>& out) {
+    auto& deferred = ds.res.deferredDestroys;
+    if (deferred.empty()) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < deferred.size(); ++i) {
+        const bool busy = std::visit(
+            [&](const auto& owned) {
+                using T = std::decay_t<decltype(owned)>;
+                if constexpr (std::same_as<T, AllocOwnedImage>)
+                    return ds.sparse.releaseBusyImages.contains(keyOf(owned.get()));
+                else
+                    return ds.sparse.releaseBusyBuffers.contains(keyOf(owned.get()));
+            },
+            deferred[i]);
+        if (busy) {
+            if (kept != i) deferred[kept] = std::move(deferred[i]);
+            ++kept;
+        } else {
+            out.push_back(std::move(deferred[i]));
+        }
+    }
+    deferred.resize(kept);
+    ds.deferredDestroyCount.store(static_cast<uint32_t>(deferred.size()),
+                                  std::memory_order_relaxed);
+}
+
+Tracker* bufferTracker(DeviceState& ds, LockProof<DeviceLock> devProof, VkBuffer buffer) {
+    const BufferKey key = keyOf(buffer);
+    {
+        TaggedSharedLock tlk(ds.sparse.trackerMtx, devProof);
+        auto it = ds.sparse.bufferTrackers.find(key);
+        if (it != ds.sparse.bufferTrackers.end()) return it->second.get();
+    }
+    auto dit = ds.res.buffers.find(key);
+    if (dit == ds.res.buffers.end()) {
+        ds.stats.resTrackerMissing++;
+        return nullptr;
+    }
+    auto t = std::make_unique<Tracker>();
+    t->id = TrackerId{++ds.sparse.nextTrackerId};
+    t->deferUnbind = ds.cfg.sparse.deferUnbind;
+    t->setSink(&ds);
+    const VkDeviceSize trackSize = dit->second.memSize ? dit->second.memSize : dit->second.ci.size;
+    t->initBuffer(buffer, trackSize, dit->second.alignment);
+    return publishTrackerLocked(ds, devProof, key, std::move(t));
+}
+
+Tracker* imageTracker(DeviceState& ds, LockProof<DeviceLock> devProof, VkImage image) {
+    const ImageKey key = keyOf(image);
+    {
+        TaggedSharedLock tlk(ds.sparse.trackerMtx, devProof);
+        auto it = ds.sparse.imageTrackers.find(key);
+        if (it != ds.sparse.imageTrackers.end()) return it->second.get();
+    }
+    auto dit = ds.res.images.find(key);
+    if (dit == ds.res.images.end()) {
+        ds.stats.resTrackerMissing++;
+        return nullptr;
+    }
+    const ImageDesc& d = dit->second;
+    auto t = std::make_unique<Tracker>();
+    t->id = TrackerId{++ds.sparse.nextTrackerId};
+    t->deferUnbind = ds.cfg.sparse.deferUnbind;
+    t->setSink(&ds);
+    t->initImage(image, d.ci.extent, d.ci.mipLevels, d.ci.arrayLayers, d.gran, d.aspectMask,
+                 d.trackable, d.tileByteSize);
+    return publishTrackerLocked(ds, devProof, key, std::move(t));
+}
+
+// Returns true while the resource still maps memory; such handles are destroyed
+// outright instead of cached with stale driver bindings.
+bool dropTracker(DeviceState& ds, LockProof<DeviceLock> devProof, ImageKey key) {
+    return dropTrackerImpl(ds, devProof, key);
+}
+
+bool dropTracker(DeviceState& ds, LockProof<DeviceLock> devProof, BufferKey key) {
+    return dropTrackerImpl(ds, devProof, key);
+}
+
+VkResult dCreateImage(DeviceState& ds, const VkImageCreateInfo* ci,
+                      const VkAllocationCallbacks* alloc, VkImage* out) {
+    constexpr VkImageCreateFlags kSparseMask =
+        vkFlags(VK_IMAGE_CREATE_SPARSE_BINDING_BIT, VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+                VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
+    if (!ds.cfg.sparse.enabled || !ci || (ci->flags & kSparseMask) == 0)
+        return ds.drv.CreateImage(ds.device, ci, alloc, out);
+
+    ImageDesc desc = makeImageDesc(ci);
+    if (ds.cfg.sparse.resourceCache && desc.cacheable && alloc == nullptr) {
+        if (const auto hit = tryResurrectCached<CachedImage, VkImage>(
+                ds, desc.hash, &ResourceCacheState::images,
+                [&](const CachedImage& c) { return sameImage(c.desc, desc); })) {
+            *out = *hit;
+            return VK_SUCCESS;
+        }
+    }
+
+    const VkResult r = ds.drv.CreateImage(ds.device, ci, alloc, out);
     if (r != VK_SUCCESS) return r;
 
     // Only single-aspect resident images are tile-tracked; others stay identity-only.
-    if (ci->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) queryImageSparseLayout(ds, *out, &desc);
+    if (ci->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) queryImageSparseLayout(ds, *out, desc);
 
-    std::lock_guard<std::mutex> lk(ds->mtx);
-    ds->images[keyOf(*out)] = std::move(desc);
-    ds->stats.resCreates++;
+    TaggedLock lk(ds.mtx);
+    ds.res.images[keyOf(*out)] = std::move(desc);
+    ds.stats.resCreates++;
     return r;
 }
 
-void dDestroyImage(DeviceState* ds, VkImage image, const VkAllocationCallbacks* alloc) {
+void dDestroyImage(DeviceState& ds, VkImage image, const VkAllocationCallbacks* alloc) {
     if (image == VK_NULL_HANDLE) return;
-    if (!ds->cfg.enabled) {
-        ds->drv.DestroyImage(ds->device, image, alloc);
+    if (!ds.cfg.sparse.enabled) {
+        ds.drv.DestroyImage(ds.device, image, alloc);
         return;
     }
     std::vector<CachedRes> evicted;
     std::vector<DeferredResDestroy> resReady;
     const bool destroyNow =
-        destroyResourceLocked(ds, image, true, alloc, ds->images, ds->releaseBusyImages, evicted,
-                              resReady, [](CachedRes& e, VkImage h, ImageDesc&& d) {
-                                  e.isImage = true;
-                                  e.image = h;
-                                  e.imageDesc = std::move(d);
-                              });
-    destroyDeferredResources(ds, resReady);
-    destroyEvicted(ds, evicted);
-    if (destroyNow) ds->drv.DestroyImage(ds->device, image, alloc);
+        destroyResourceLocked<CachedImage>(ds, image, alloc, &ResourceCacheState::images,
+                                           ds.sparse.releaseBusyImages, evicted, resReady);
+    resReady.clear();
+    evicted.clear();
+    if (destroyNow) ds.drv.DestroyImage(ds.device, image, alloc);
 }
 
-VkResult dCreateBuffer(DeviceState* ds, const VkBufferCreateInfo* ci,
+VkResult dCreateBuffer(DeviceState& ds, const VkBufferCreateInfo* ci,
                        const VkAllocationCallbacks* alloc, VkBuffer* out) {
-    constexpr VkBufferCreateFlags kSparseMask = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
-                                                VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
-                                                VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
-    if (!ds->cfg.enabled || !ci || (ci->flags & kSparseMask) == 0)
-        return ds->drv.CreateBuffer(ds->device, ci, alloc, out);
+    constexpr VkBufferCreateFlags kSparseMask =
+        vkFlags(VK_BUFFER_CREATE_SPARSE_BINDING_BIT, VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+                VK_BUFFER_CREATE_SPARSE_ALIASED_BIT);
+    if (!ds.cfg.sparse.enabled || !ci || (ci->flags & kSparseMask) == 0)
+        return ds.drv.CreateBuffer(ds.device, ci, alloc, out);
 
     BufferDesc desc = makeBufferDesc(ci);
-    if (ds->cfg.resourceCache && desc.cacheable && alloc == nullptr &&
-        tryResurrectCached(
-            ds, desc.hash, ds->buffers,
-            [&](const CachedRes& c) {
-                return !c.isImage && c.buffer != VK_NULL_HANDLE && sameBuffer(c.bufferDesc, desc);
-            },
-            [](CachedRes& c, VkBuffer* hit, auto& map) {
-                *hit = c.buffer;
-                map[keyOf(*hit)] = std::move(c.bufferDesc);
-            },
-            out)) {
-        return VK_SUCCESS;
+    if (ds.cfg.sparse.resourceCache && desc.cacheable && alloc == nullptr) {
+        if (const auto hit = tryResurrectCached<CachedBuffer, VkBuffer>(
+                ds, desc.hash, &ResourceCacheState::buffers,
+                [&](const CachedBuffer& c) { return sameBuffer(c.desc, desc); })) {
+            *out = *hit;
+            return VK_SUCCESS;
+        }
     }
 
-    const VkResult r = ds->drv.CreateBuffer(ds->device, ci, alloc, out);
+    const VkResult r = ds.drv.CreateBuffer(ds.device, ci, alloc, out);
     if (r != VK_SUCCESS) return r;
 
     desc.memSize = ci->size;
-    if (ds->drv.GetBufferMemoryRequirements) {
+    if (ds.drv.GetBufferMemoryRequirements) {
         VkMemoryRequirements req{};
-        ds->drv.GetBufferMemoryRequirements(ds->device, *out, &req);
+        ds.drv.GetBufferMemoryRequirements(ds.device, *out, &req);
         if (req.alignment != 0) desc.alignment = req.alignment;
         if (req.size > desc.memSize) desc.memSize = req.size;
     }
 
-    std::lock_guard<std::mutex> lk(ds->mtx);
-    ds->buffers[keyOf(*out)] = std::move(desc);
-    ds->stats.resCreates++;
+    TaggedLock lk(ds.mtx);
+    ds.res.buffers[keyOf(*out)] = std::move(desc);
+    ds.stats.resCreates++;
     return r;
 }
 
-void dDestroyBuffer(DeviceState* ds, VkBuffer buffer, const VkAllocationCallbacks* alloc) {
+void dDestroyBuffer(DeviceState& ds, VkBuffer buffer, const VkAllocationCallbacks* alloc) {
     if (buffer == VK_NULL_HANDLE) return;
-    if (!ds->cfg.enabled) {
-        ds->drv.DestroyBuffer(ds->device, buffer, alloc);
+    if (!ds.cfg.sparse.enabled) {
+        ds.drv.DestroyBuffer(ds.device, buffer, alloc);
         return;
     }
     std::vector<CachedRes> evicted;
     std::vector<DeferredResDestroy> resReady;
     const bool destroyNow =
-        destroyResourceLocked(ds, buffer, false, alloc, ds->buffers, ds->releaseBusyBuffers,
-                              evicted, resReady, [](CachedRes& e, VkBuffer h, BufferDesc&& d) {
-                                  e.isImage = false;
-                                  e.buffer = h;
-                                  e.bufferDesc = std::move(d);
-                              });
-    destroyDeferredResources(ds, resReady);
-    destroyEvicted(ds, evicted);
-    if (destroyNow) ds->drv.DestroyBuffer(ds->device, buffer, alloc);
+        destroyResourceLocked<CachedBuffer>(ds, buffer, alloc, &ResourceCacheState::buffers,
+                                            ds.sparse.releaseBusyBuffers, evicted, resReady);
+    resReady.clear();
+    evicted.clear();
+    if (destroyNow) ds.drv.DestroyBuffer(ds.device, buffer, alloc);
 }
 
 } // namespace vktuning

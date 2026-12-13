@@ -2,35 +2,41 @@
 #include "vkt_pacer.h"
 
 #include <algorithm>
+#include <array>
+#include <ranges>
+#include <span>
+#include <utility>
 
 #include "vkt_constants.h"
 #include "vkt_util.h"
 
 namespace vktuning {
 
+using namespace std::chrono_literals;
+
 namespace {
 
-void fillFrametimeStats(const RollingRing<uint64_t, PacerCore::kStatWindow>& samples,
+void fillFrametimeStats(const RollingRing<Nanos, PacerCore::kStatWindow>& samples,
                         PacerStatsSnapshot* s) {
     const uint32_t n = samples.count();
     if (n == 0) return;
 
-    uint64_t sorted[PacerCore::kStatWindow];
-    uint64_t sum = 0;
+    std::array<Nanos, PacerCore::kStatWindow> sorted{};
+    Nanos sum{0};
     for (uint32_t i = 0; i < n; ++i) {
         sorted[i] = samples[i];
         sum += sorted[i];
     }
-    std::sort(sorted, sorted + n);
-    s->ftAvgNs = sum / n;
-    s->actualFps = s->ftAvgNs > 0 ? (1e9 / double(s->ftAvgNs)) : 0.0;
-    s->ftP99Ns = sorted[std::min<uint32_t>((n * 99) / 100, n - 1)];
-    s->ftMaxNs = sorted[n - 1];
+    std::ranges::sort(std::span(sorted).first(n));
+    s->ftAvg = sum / n;
+    s->actualFps = periodToHz(s->ftAvg);
+    s->ftP99 = sorted[std::min<uint32_t>((n * kP99Percentile) / 100, n - 1)];
+    s->ftMax = sorted[n - 1];
 
-    uint64_t madSum = 0;
+    Nanos madSum{0};
     for (uint32_t i = 0; i < n; ++i)
-        madSum += absDiff(samples[i], s->ftAvgNs);
-    s->ftJitterNs = madSum / n;
+        madSum += std::chrono::abs(samples[i] - s->ftAvg);
+    s->ftJitter = madSum / n;
 }
 
 } // namespace
@@ -45,22 +51,24 @@ uint32_t PacerCore::effectivePipelineDepth() const {
     return std::max<uint32_t>(minDepth, 1);
 }
 
-uint64_t PacerCore::computeCeilingPeriodNs() const {
-    const uint64_t tMin = (refreshDurationNs_ > 0) ? refreshDurationNs_ : vrrInfo_.nominalRefreshNs;
-    if (tMin == 0) return 0;
+Nanos PacerCore::computeCeilingPeriod() const {
+    const Nanos tMin =
+        (refreshDuration_ > Nanos::zero()) ? refreshDuration_ : vrrInfo_.nominalRefresh;
+    if (tMin <= Nanos::zero()) return Nanos::zero();
     // Temporal VRR ceiling margin: at least 300 us, expanding gently for scanline quantization
     // plus outlier-free steady scanout error.
-    const uint64_t linePad = (vrrInfo_.lineTimeNs > 0) ? (2 * vrrInfo_.lineTimeNs) : (20 * kUs);
-    const uint64_t margin = std::clamp<uint64_t>(
-        std::max<uint64_t>(kMinVrrCeilingMarginNs, linePad + 2 * steadyAbsErrEmaNs_),
-        kMinVrrCeilingMarginNs, kMaxVrrCeilingMarginNs);
+    const Nanos linePad =
+        (vrrInfo_.lineTime > Nanos::zero()) ? (2 * vrrInfo_.lineTime) : Nanos{20us};
+    const Nanos margin =
+        std::clamp<Nanos>(std::max<Nanos>(kMinVrrCeilingMargin, linePad + 2 * steadyAbsErrEma_),
+                          kMinVrrCeilingMargin, kMaxVrrCeilingMargin);
     return tMin + margin;
 }
 
 void PacerCore::configure(const PacerConfig& cfg) {
     cfg_ = cfg;
-    observedSpinTailNs_ = cfg_.spinUs * kUs;
-    jitCtrl_.configure(cfg_.headroomUs);
+    observedSpinTail_ = cfg_.spin;
+    jitCtrl_.configure(cfg_.headroom);
     reset();
 }
 
@@ -69,23 +77,23 @@ void PacerCore::reset() {
     periodCtrl_.reset();
     jitCtrl_.reset();
 
-    steadyAbsErrEmaNs_ = 0;
+    steadyAbsErrEma_ = Nanos::zero();
     vrrActive_ = true;
 
-    lastScanoutNs_ = 0;
+    lastScanout_ = MonoTime{};
     lastScheduledId_ = 0;
     lastCompletedId_ = 0;
     lastEnqueuedWakeId_ = 0;
     wakeHead_ = 0;
     wakeCount_ = 0;
-    std::fill(std::begin(wakeQueue_), std::end(wakeQueue_), WakeEvent{});
+    std::ranges::fill(wakeQueue_, WakeEvent{});
     depthSamples_.clear(1);
 
-    std::fill(std::begin(frames_), std::end(frames_), FrameRecord{});
+    std::ranges::fill(frames_, FrameRecord{});
     ftSamples_.clear();
-    scanErrEmaNs_ = 0;
+    scanErrEma_ = Nanos::zero();
     hasScanErrEma_ = false;
-    jitDelayEmaNs_ = 0;
+    jitDelayEma_ = Nanos::zero();
 
     pacedFrames_ = 0;
     feedbackFrames_ = 0;
@@ -95,9 +103,9 @@ void PacerCore::reset() {
         vrrInfo_.minVrrHz = cfg_.minVrrHz;
         vrrInfo_.vrrCapable = true;
     }
-    computeVrrBtrBounds(&vrrInfo_, refreshDurationNs_);
+    computeVrrBtrBounds(vrrInfo_, refreshDuration_);
     periodCtrl_.updateBtrBounds(vrrInfo_);
-    periodCtrl_.initFromCeiling(computeCeilingPeriodNs());
+    periodCtrl_.initFromCeiling(computeCeilingPeriod());
 }
 
 void PacerCore::setDisplayVrrInfo(const DisplayVrrInfo& info) {
@@ -106,25 +114,26 @@ void PacerCore::setDisplayVrrInfo(const DisplayVrrInfo& info) {
         vrrInfo_.minVrrHz = cfg_.minVrrHz;
         vrrInfo_.vrrCapable = true;
     }
-    computeVrrBtrBounds(&vrrInfo_, refreshDurationNs_);
+    computeVrrBtrBounds(vrrInfo_, refreshDuration_);
     periodCtrl_.updateBtrBounds(vrrInfo_);
-    if (!periodCtrl_.initialized()) periodCtrl_.initFromCeiling(computeCeilingPeriodNs());
+    if (!periodCtrl_.initialized()) periodCtrl_.initFromCeiling(computeCeilingPeriod());
 }
 
-void PacerCore::setDisplayTiming(uint64_t refreshDurationNs, uint64_t refreshIntervalNs) {
-    const bool refreshChanged = (refreshDurationNs > 0 && refreshDurationNs != refreshDurationNs_);
-    if (refreshDurationNs > 0) refreshDurationNs_ = refreshDurationNs;
+void PacerCore::setDisplayTiming(Nanos refreshDuration, uint64_t refreshIntervalRaw) {
+    const bool refreshChanged =
+        (refreshDuration > Nanos::zero() && refreshDuration != refreshDuration_);
+    if (refreshDuration > Nanos::zero()) refreshDuration_ = refreshDuration;
 
     // wp_presentation v3 explicit VRR/fixed-refresh signaling.
-    if (refreshIntervalNs == UINT64_MAX)
+    if (refreshIntervalRaw == kVrrRefreshIntervalSentinel)
         setVrrActive(true);
-    else if (refreshIntervalNs > 0 && refreshDurationNs > 0)
+    else if (refreshIntervalRaw > 0 && refreshDuration > Nanos::zero())
         setVrrActive(false);
 
     if (refreshChanged || (vrrActive_ && !periodCtrl_.initialized())) {
-        computeVrrBtrBounds(&vrrInfo_, refreshDurationNs_);
+        computeVrrBtrBounds(vrrInfo_, refreshDuration_);
         periodCtrl_.updateBtrBounds(vrrInfo_);
-        if (vrrActive_) periodCtrl_.clampToCeiling(computeCeilingPeriodNs());
+        if (vrrActive_) periodCtrl_.clampToCeiling(computeCeilingPeriod());
     }
 }
 
@@ -134,55 +143,53 @@ void PacerCore::setVrrActive(bool enabled) {
     vrrActive_ = enabled;
 }
 
-void PacerCore::popValidWakeEvent(uint64_t nowNs, uint64_t driverId, uint64_t* outWakeNs,
-                                  uint64_t* outSleptNs) {
+PacerCore::WakeEvent PacerCore::popValidWakeEvent(MonoTime now, uint64_t driverId) {
     // Pair this present 1-to-1 with the oldest unexpired vkWaitForPresent2KHR wake event so
     // pipelined multi-thread engines measure exact wake-to-GPU work and pipeline depth.
     while (wakeCount_ > 0) {
         const WakeEvent ev = wakeQueue_[wakeHead_];
         wakeHead_ = (wakeHead_ + 1) % kWakeQueueSize;
         wakeCount_--;
-        if (ev.wakeNs == 0 || nowNs < ev.wakeNs || (nowNs - ev.wakeNs) > kMaxWakeAgeNs) continue;
+        if (ev.wake == MonoTime{} || now < ev.wake || (now - ev.wake) > kMaxWakeAge) continue;
         if (ev.waitedDriverId > 0 && driverId <= ev.waitedDriverId) continue;
-        *outWakeNs = ev.wakeNs;
-        *outSleptNs = ev.sleptNs;
         if (ev.waitedDriverId > 0 && driverId > ev.waitedDriverId) {
-            const uint8_t frameDepth =
+            const auto frameDepth =
                 static_cast<uint8_t>(std::min<uint64_t>(driverId - ev.waitedDriverId, 4));
             depthSamples_.push(std::clamp<uint8_t>(frameDepth, 1, 3));
         }
-        return;
+        return ev;
     }
+    return {};
 }
 
-ScheduleDecision PacerCore::schedulePresent(uint64_t nowNs, uint64_t driverId, uint64_t appId,
+ScheduleDecision PacerCore::schedulePresent(MonoTime now, uint64_t driverId, uint64_t appId,
                                             VkPresentStageFlagsEXT appStages,
                                             uint64_t appTargetTime) {
     ScheduleDecision out{};
     if (!vrrActive_) return out;
 
-    uint64_t wakeRef = 0;
-    uint64_t wakeSlept = 0;
-    popValidWakeEvent(nowNs, driverId, &wakeRef, &wakeSlept);
+    const WakeEvent wake = popValidWakeEvent(now, driverId);
 
     bool reanchoredLate = false;
-    const double curPeriodDouble = periodCtrl_.currentPeriodNs();
-    const uint64_t curPeriod = periodCtrl_.periodFloorNs();
-    if (curPeriod > 0) {
+    const NanosF curPeriodF = periodCtrl_.currentPeriod();
+    const Nanos curPeriod = periodCtrl_.periodFloor();
+    if (curPeriod > Nanos::zero()) {
         pacedFrames_++;
         const uint64_t inFlight = (lastScheduledId_ > lastCompletedId_)
                                       ? std::min<uint64_t>(lastScheduledId_ - lastCompletedId_, 3)
                                       : 0;
-        const PhaseGrid::Slot slot =
-            grid_.schedule(nowNs, lastScanoutNs_, inFlight, curPeriodDouble, kMinPresentLeadNs);
+        const auto slot = grid_.schedule(now, lastScanout_, inFlight, curPeriodF, kMinPresentLead);
         reanchoredLate = slot.slippedLate;
         if (slot.valid) {
             out.useTargetTime = true;
-            out.logicalTargetNs = slot.target;
-            const int64_t bias = jitCtrl_.compositorBiasNs();
-            const int64_t targetSigned = static_cast<int64_t>(out.logicalTargetNs) + bias;
-            out.targetTimeNs = targetSigned > 0 ? static_cast<uint64_t>(targetSigned) : 1;
-            out.biasUsedNs = bias;
+            out.logicalTarget = slot.target;
+            const Nanos bias = jitCtrl_.compositorBias();
+            const MonoTime biasedTarget = out.logicalTarget + bias;
+            // A negative bias can pull the hardware target behind the submit instant; request
+            // the earliest possible present instead of a timestamp in the past.
+            const MonoTime floorTime = std::max(now, MonoTime{Nanos{1}});
+            out.targetTime = std::max(biasedTarget, floorTime);
+            out.biasUsed = bias;
         }
     }
 
@@ -190,13 +197,13 @@ ScheduleDecision PacerCore::schedulePresent(uint64_t nowNs, uint64_t driverId, u
     rec = FrameRecord{};
     rec.driverPresentId = driverId;
     rec.appPresentId = appId;
-    rec.wakeNs = wakeRef;
-    rec.submitNs = nowNs;
-    rec.logicalTargetNs = out.logicalTargetNs;
+    rec.wake = wake.wake;
+    rec.submit = now;
+    rec.logicalTarget = out.logicalTarget;
     rec.appTargetTime = appTargetTime;
-    rec.jitSleptNs = wakeSlept;
-    rec.targetPeriodNs = curPeriod;
-    rec.biasUsedNs = out.biasUsedNs;
+    rec.jitSlept = wake.slept;
+    rec.targetPeriod = curPeriod;
+    rec.biasUsed = out.biasUsed;
     rec.appRequestedStages = appStages;
     rec.useTargetTime = out.useTargetTime;
     rec.reanchoredLate = reanchoredLate;
@@ -215,138 +222,134 @@ const FrameRecord* PacerCore::findFrame(uint64_t driverId) const {
     return rec.driverPresentId == driverId ? &rec : nullptr;
 }
 
-void PacerCore::recordScanoutInterval(uint64_t dtNs, int64_t scanErrNs) {
-    if (dtNs > 0 && dtNs < kMaxFrametimeSampleNs) ftSamples_.push(dtNs);
-    emaInitOrUpdate(scanErrEmaNs_, hasScanErrEma_, scanErrNs, 4);
-    const uint64_t absErr = static_cast<uint64_t>(scanErrNs >= 0 ? scanErrNs : -scanErrNs);
-    if (absErr < 1000 * kUs) steadyAbsErrEmaNs_ = emaUpdate(steadyAbsErrEmaNs_, absErr, 4);
+void PacerCore::recordScanoutInterval(Nanos dt, Nanos scanErr) {
+    if (dt > Nanos::zero() && dt < kMaxFrametimeSample) ftSamples_.push(dt);
+    emaInitOrUpdate(scanErrEma_, hasScanErrEma_, scanErr, 4);
+    const Nanos absErr = std::chrono::abs(scanErr);
+    if (absErr < 1ms) steadyAbsErrEma_ = emaUpdate(steadyAbsErrEma_, absErr, 4);
 }
 
-bool PacerCore::evaluateScanoutMiss(uint64_t driverId, const FrameRecord& rec, uint64_t scanoutNs,
-                                    int64_t* outScanErrNs) {
-    *outScanErrNs = 0;
-    if (!rec.useTargetTime || rec.logicalTargetNs == 0) return false;
+PacerCore::ScanoutMissEval PacerCore::evaluateScanoutMiss(uint64_t driverId, const FrameRecord& rec,
+                                                          MonoTime scanout) {
+    if (!rec.useTargetTime || rec.logicalTarget == MonoTime{}) return {};
 
-    const uint64_t framePeriod = rec.targetPeriodNs > 0 ? rec.targetPeriodNs : periodFloorNs();
-    const int64_t scanErrNs =
-        static_cast<int64_t>(scanoutNs) - static_cast<int64_t>(rec.logicalTargetNs);
-    *outScanErrNs = scanErrNs;
+    const Nanos framePeriod = rec.targetPeriod > Nanos::zero() ? rec.targetPeriod : periodFloor();
+    const Nanos scanErr = scanout - rec.logicalTarget;
 
-    const uint64_t missThresh = std::max<uint64_t>(framePeriod / 4, 1500 * kUs);
-    if (scanErrNs <= static_cast<int64_t>(missThresh)) return false;
+    const Nanos missThresh = std::max<Nanos>(framePeriod / 4, 1500us);
+    if (scanErr <= missThresh) return {false, scanErr};
 
     missedTargets_++;
-    if (grid_.anchored() && driverId == lastCompletedId_ &&
-        scanErrNs > static_cast<int64_t>(framePeriod / 2)) {
+    if (grid_.anchored() && driverId == lastCompletedId_ && scanErr > framePeriod / 2) {
         grid_.dropAnchorOnSlip();
     }
-    return true;
+    return {true, scanErr};
 }
 
-void PacerCore::onPresentationFeedback(uint64_t driverId, uint64_t scanoutNs,
-                                       uint64_t gpuDoneMonoNs, uint64_t refreshDurationNs,
-                                       uint64_t refreshIntervalNs,
-                                       const DynamicGpuMetrics* gpuMetrics) {
-    setDisplayTiming(refreshDurationNs, refreshIntervalNs);
-    if (!vrrActive_ || scanoutNs == 0) return;
+void PacerCore::onPresentationFeedback(uint64_t driverId, MonoTime scanout,
+                                       std::optional<MonoTime> gpuDoneMono, Nanos refreshDuration,
+                                       uint64_t refreshIntervalRaw,
+                                       std::optional<DynamicGpuMetrics> gpuMetrics) {
+    setDisplayTiming(refreshDuration, refreshIntervalRaw);
+    if (!vrrActive_ || scanout == MonoTime{}) return;
 
-    const uint64_t prevScanout = lastScanoutNs_;
-    const uint64_t dtNs =
-        (prevScanout > 0 && scanoutNs > prevScanout) ? (scanoutNs - prevScanout) : 0;
-    if (scanoutNs > lastScanoutNs_) lastScanoutNs_ = scanoutNs;
+    const MonoTime prevScanout = lastScanout_;
+    const Nanos dt = (prevScanout != MonoTime{} && scanout > prevScanout) ? (scanout - prevScanout)
+                                                                          : Nanos::zero();
+    if (scanout > lastScanout_) lastScanout_ = scanout;
     if (driverId > lastCompletedId_) lastCompletedId_ = driverId;
     feedbackFrames_++;
 
     const FrameRecord& rec = frames_[driverId % kFrameRingSize];
     if (rec.driverPresentId != driverId) {
-        if (dtNs > 0) recordScanoutInterval(dtNs, 0);
+        if (dt > Nanos::zero()) recordScanoutInterval(dt, Nanos::zero());
         return;
     }
 
-    int64_t scanErrNs = 0;
-    const bool frameMissed = evaluateScanoutMiss(driverId, rec, scanoutNs, &scanErrNs);
-    recordScanoutInterval(dtNs, scanErrNs);
+    const auto [frameMissed, scanErr] = evaluateScanoutMiss(driverId, rec, scanout);
+    recordScanoutInterval(dt, scanErr);
 
-    const DynamicGpuMetrics gpu = gpuMetrics ? *gpuMetrics : DynamicGpuMetrics{};
+    const DynamicGpuMetrics gpu = gpuMetrics.value_or(DynamicGpuMetrics{});
     const uint32_t depth = effectivePipelineDepth();
-    const uint64_t framePeriod = rec.targetPeriodNs > 0 ? rec.targetPeriodNs : periodFloorNs();
+    const Nanos framePeriod = rec.targetPeriod > Nanos::zero() ? rec.targetPeriod : periodFloor();
 
     JitFeedback jfb{};
-    jfb.wakeNs = rec.wakeNs;
-    jfb.submitNs = rec.submitNs;
-    jfb.logicalTargetNs = rec.logicalTargetNs;
-    jfb.scanoutNs = scanoutNs;
-    jfb.scanoutDtNs = dtNs;
-    jfb.gpuDoneMonoNs = gpuDoneMonoNs;
-    jfb.gpuFrameActiveNs = gpu.frameActiveNs;
+    jfb.wake = rec.wake;
+    jfb.submit = rec.submit;
+    jfb.logicalTarget = rec.logicalTarget;
+    jfb.scanout = scanout;
+    jfb.scanoutDt = dt;
+    jfb.gpuDoneMono = gpuDoneMono;
+    jfb.gpuFrameActive = gpu.frameActive;
     jfb.gpuValid = gpu.valid;
-    jfb.jitSleptNs = rec.jitSleptNs;
-    jfb.framePeriodNs = framePeriod;
-    jfb.refreshDurationNs = refreshDurationNs_;
-    jfb.biasUsedNs = rec.biasUsedNs;
+    jfb.jitSlept = rec.jitSlept;
+    jfb.framePeriod = framePeriod;
+    jfb.refreshDuration = refreshDuration_;
+    jfb.biasUsed = rec.biasUsed;
     jfb.feedbackFrames = feedbackFrames_;
     jfb.useTargetTime = rec.useTargetTime;
     jitCtrl_.onPrePeriodFeedback(jfb);
 
-    const double ceilNs = double(computeCeilingPeriodNs());
+    const Nanos ceilPeriod = computeCeilingPeriod();
     if (feedbackFrames_ > kStartupWarmupFrames) {
         RateFeedback rfb{};
-        rfb.wakeNs = rec.wakeNs;
-        rfb.submitNs = rec.submitNs;
-        rfb.logicalTargetNs = rec.logicalTargetNs;
-        rfb.jitSleptNs = rec.jitSleptNs;
-        rfb.dtNs = dtNs;
-        rfb.scanErrNs = scanErrNs;
-        rfb.gpuDoneMonoNs = gpuDoneMonoNs;
-        rfb.effectiveHeadroomNs = jitCtrl_.effectiveHeadroomNs();
+        rfb.wake = rec.wake;
+        rfb.submit = rec.submit;
+        rfb.logicalTarget = rec.logicalTarget;
+        rfb.jitSlept = rec.jitSlept;
+        rfb.dt = dt;
+        rfb.scanErr = scanErr;
+        rfb.gpuDoneMono = gpuDoneMono;
+        rfb.effectiveHeadroom = jitCtrl_.effectiveHeadroom();
         rfb.pipelineDepth = depth;
         rfb.useTargetTime = rec.useTargetTime;
         rfb.reanchoredLate = rec.reanchoredLate;
         rfb.frameMissed = frameMissed;
         rfb.gpuBusyFraction = gpu.busyFraction;
-        rfb.gpuFrameActiveNs = gpu.frameActiveNs;
-        rfb.gpuActiveEnvelopeNs = gpu.activeEnvelopeNs;
-        rfb.gpuQueueDelayNs = gpu.queueDelayNs;
+        rfb.gpuFrameActive = gpu.frameActive;
+        rfb.gpuActiveEnvelope = gpu.activeEnvelope;
+        rfb.gpuQueueDelay = gpu.queueDelay;
         rfb.gpuValid = gpu.valid;
-        periodCtrl_.update(rfb, ceilNs);
+        periodCtrl_.update(rfb, ceilPeriod);
     } else if (gpu.valid) {
         // Still capture startup GPU metrics for telemetry snapshot before warmup ends.
         RateFeedback warmupFb{};
         warmupFb.gpuBusyFraction = gpu.busyFraction;
-        warmupFb.gpuFrameActiveNs = gpu.frameActiveNs;
-        warmupFb.gpuQueueDelayNs = gpu.queueDelayNs;
+        warmupFb.gpuFrameActive = gpu.frameActive;
+        warmupFb.gpuQueueDelay = gpu.queueDelay;
         warmupFb.gpuValid = true;
-        periodCtrl_.update(warmupFb, 0.0);
+        periodCtrl_.update(warmupFb, Nanos::zero());
     }
 
-    jitCtrl_.onPostPeriodUpdate(dtNs, periodFloorNs(), depth, frameMissed);
+    jitCtrl_.onPostPeriodUpdate(dt, periodFloor(), depth, frameMissed);
 }
 
-uint64_t PacerCore::computeJitWakeTime(uint64_t waitedDriverId, uint64_t nowNs, uint64_t timeoutNs,
-                                       uint64_t callStartNs) const {
-    if (!vrrActive_) return 0;
+std::optional<MonoTime> PacerCore::computeJitWakeTime(uint64_t waitedDriverId, MonoTime now,
+                                                      std::optional<Nanos> timeout,
+                                                      MonoTime callStart) const {
+    if (!vrrActive_) return std::nullopt;
     const FrameRecord* rec = findFrame(waitedDriverId);
     JitWakeQuery q{};
     q.waitedId = waitedDriverId;
-    q.nowNs = nowNs;
-    q.timeoutNs = timeoutNs;
-    q.callStartNs = callStartNs;
-    q.curPeriodNs = periodFloorNs();
-    q.refreshDurationNs = refreshDurationNs_;
+    q.now = now;
+    q.timeout = timeout;
+    q.callStart = callStart;
+    q.curPeriod = periodFloor();
+    q.refreshDuration = refreshDuration_;
     q.pipelineDepth = effectivePipelineDepth();
     q.anchored = grid_.anchored();
-    q.lastTargetNs = grid_.lastTarget();
-    q.lastScanoutNs = lastScanoutNs_;
+    q.lastTarget = grid_.lastTarget();
+    q.lastScanout = lastScanout_;
     q.lastScheduledId = lastScheduledId_;
     q.hasWaitedRec = (rec != nullptr);
     if (rec) {
         q.waitedUseTargetTime = rec->useTargetTime;
-        q.waitedLogicalTargetNs = rec->logicalTargetNs;
+        q.waitedLogicalTarget = rec->logicalTarget;
     }
     return jitCtrl_.computeWakeTime(q);
 }
 
-void PacerCore::onFrameWake(uint64_t waitedDriverId, uint64_t nowNs, uint64_t sleptNs) {
+void PacerCore::onFrameWake(uint64_t waitedDriverId, MonoTime now, Nanos slept) {
     if (!vrrActive_) return;
     if (waitedDriverId > 0 && waitedDriverId <= lastEnqueuedWakeId_) return;
     if (waitedDriverId > 0) lastEnqueuedWakeId_ = waitedDriverId;
@@ -355,9 +358,9 @@ void PacerCore::onFrameWake(uint64_t waitedDriverId, uint64_t nowNs, uint64_t sl
         wakeCount_--;
     }
     const uint32_t tail = (wakeHead_ + wakeCount_) % kWakeQueueSize;
-    wakeQueue_[tail] = WakeEvent{waitedDriverId, nowNs, sleptNs};
+    wakeQueue_[tail] = WakeEvent{waitedDriverId, now, slept};
     wakeCount_++;
-    jitDelayEmaNs_ = emaUpdate(jitDelayEmaNs_, sleptNs, 4);
+    jitDelayEma_ = emaUpdate(jitDelayEma_, slept, 4);
 }
 
 PacerStatsSnapshot PacerCore::snapshot() const {
@@ -369,19 +372,17 @@ PacerStatsSnapshot PacerCore::snapshot() const {
     s.targetFps = currentTargetFps();
     s.gpuBusyPct = periodCtrl_.hasGpuMetrics() ? (periodCtrl_.lastBusyFraction() * 100.0) : 0.0;
     s.minVrrHz = vrrInfo_.minVrrHz;
-    s.maxVrrHz = (vrrInfo_.maxVrrHz > 0.0)
-                     ? vrrInfo_.maxVrrHz
-                     : (refreshDurationNs_ > 0 ? (1e9 / double(refreshDurationNs_)) : 0.0);
-    s.gpuWorkAvgNs = jitCtrl_.gpuWorkAvgNs();
-    s.gpuActiveAvgNs = periodCtrl_.gpuActiveEmaNs();
-    s.gpuQueueDelayNs = periodCtrl_.hasGpuMetrics() ? periodCtrl_.lastQueueDelayNs() : 0;
-    s.workEnvelopeNs = jitCtrl_.workEnvelopeNs();
-    s.compositorHeadroomNs = jitCtrl_.effectiveHeadroomNs();
-    s.scanErrAvgNs = scanErrEmaNs_;
-    s.compositorBiasNs = jitCtrl_.compositorBiasNs();
-    s.jitDelayAvgNs = jitDelayEmaNs_;
-    s.spinTailNs = observedSpinTailNs_;
-    s.refreshDurationNs = refreshDurationNs_;
+    s.maxVrrHz = (vrrInfo_.maxVrrHz > 0.0) ? vrrInfo_.maxVrrHz : periodToHz(refreshDuration_);
+    s.gpuWorkAvg = jitCtrl_.gpuWorkAvg();
+    s.gpuActiveAvg = periodCtrl_.gpuActiveEma();
+    s.gpuQueueDelay = periodCtrl_.hasGpuMetrics() ? periodCtrl_.lastQueueDelay() : Nanos::zero();
+    s.workEnvelope = jitCtrl_.workEnvelope();
+    s.compositorHeadroom = jitCtrl_.effectiveHeadroom();
+    s.scanErrAvg = scanErrEma_;
+    s.compositorBias = jitCtrl_.compositorBias();
+    s.jitDelayAvg = jitDelayEma_;
+    s.spinTail = observedSpinTail_;
+    s.refreshDuration = refreshDuration_;
     s.pipelineDepth = effectivePipelineDepth();
     s.vrrActive = vrrActive_;
     s.btrActive = periodCtrl_.inBtrZone();

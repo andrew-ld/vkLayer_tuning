@@ -2,27 +2,19 @@
 #pragma once
 
 #include <shaderc/shaderc.h>
-#include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <expected>
 #include <string>
 #include <vector>
 
 namespace vktuning {
 
-struct CompiledShader {
-    std::vector<uint32_t> spirv;
-    bool valid = false;
-    std::string error;
-};
+using CompiledShader = std::expected<std::vector<uint32_t>, std::string>;
 
 // Compiles a GLSL source string into optimized Vulkan SPIR-V words at runtime via shaderc.
-CompiledShader compileGlslToSpirv(const char* name, shaderc_shader_kind stage,
-                                  const char* glslSource);
-
-// Creates a VkShaderModule from a precompiled runtime shader (returns VK_NULL_HANDLE on failure).
-VkShaderModule createShaderModule(PFN_vkCreateShaderModule createFn, VkDevice device,
-                                  const CompiledShader& compiled);
+[[nodiscard]] CompiledShader compileGlslToSpirv(const char* name, shaderc_shader_kind stage,
+                                                const char* glslSource);
 
 } // namespace vktuning
 

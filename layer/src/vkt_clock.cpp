@@ -2,6 +2,7 @@
 #include "vkt_clock.h"
 
 #include <algorithm>
+#include <ranges>
 
 #include "vkt_driver.h"
 
@@ -14,84 +15,78 @@ void SafetyClock::clearFastSlots() {
 }
 
 void SafetyClock::init(const DriverFns* drv, VkDevice device) {
-    std::unique_lock<std::shared_mutex> lk(queuesMtx_);
-    drv_ = drv;
-    device_ = device;
+    TaggedLock lk(queuesMtx_);
     queues_.clear();
     clearFastSlots();
+    device_ = vk::Device{device};
+    vkDisp_ = drv ? VkLayerDispatch::fromDriver(*drv) : VkLayerDispatch{};
     index_.store(0, std::memory_order_relaxed);
     inFlight_.store(0, std::memory_order_relaxed);
 }
 
 void SafetyClock::destroyLaneLocked(QueueLane& lane) {
-    if (lane.timelineSem != VK_NULL_HANDLE && drv_ && drv_->DestroySemaphore)
-        drv_->DestroySemaphore(device_, lane.timelineSem, nullptr);
-    lane.timelineSem = VK_NULL_HANDLE;
+    lane.timelineSem.reset();
     lane.inFlight = false;
 }
 
 void SafetyClock::destroy() {
-    std::unique_lock<std::shared_mutex> lk(queuesMtx_);
-    if (!drv_) return;
+    TaggedLock lk(queuesMtx_);
+    if (!device_) return;
     for (auto& q : queues_) {
-        std::lock_guard<std::mutex> qlk(q->mtx);
-        destroyLaneLocked(q->submit);
-        destroyLaneLocked(q->sparse);
+        auto st = q->state.lock();
+        destroyLaneLocked(st->submit);
+        destroyLaneLocked(st->sparse);
     }
     clearFastSlots();
     queues_.clear();
     inFlight_.store(0, std::memory_order_relaxed);
 }
 
-int SafetyClock::slot(VkQueue queue, QueueKind kind) {
-    std::unique_lock<std::shared_mutex> lk(queuesMtx_);
+ClockSlot SafetyClock::slot(VkQueue queue, QueueKind kind) {
+    TaggedLock lk(queuesMtx_);
     for (size_t i = 0; i < queues_.size(); ++i) {
         if (queues_[i]->queue != queue) continue;
-        std::lock_guard<std::mutex> qlk(queues_[i]->mtx);
-        if (queues_[i]->kind == QueueKind::Unknown && kind != QueueKind::Unknown)
-            queues_[i]->kind = kind;
-        return int(i);
+        auto st = queues_[i]->state.lock();
+        if (st->kind == QueueKind::Unknown && kind != QueueKind::Unknown) st->kind = kind;
+        return ClockSlot{static_cast<uint32_t>(i)};
     }
     auto q = std::make_unique<QueueProbe>();
     q->queue = queue;
-    q->kind = kind;
+    q->state.lock()->kind = kind;
     QueueProbe* raw = q.get();
     const size_t idx = queues_.size();
     queues_.push_back(std::move(q));
     if (idx < kFastSlots) fastSlots_[idx].store(raw, std::memory_order_release);
-    queueCount_.store(uint32_t(queues_.size()), std::memory_order_release);
-    return int(idx);
+    queueCount_.store(static_cast<uint32_t>(queues_.size()), std::memory_order_release);
+    return ClockSlot{static_cast<uint32_t>(idx)};
 }
 
 void SafetyClock::ensureLaneSemaphoreLocked(QueueLane& lane) {
-    if (lane.broken || lane.timelineSem != VK_NULL_HANDLE) return;
-    if (!drv_ || !drv_->CreateSemaphore || !drv_->GetSemaphoreCounterValue) {
+    if (lane.broken || lane.timelineSem) return;
+    if (!device_ || !vkDisp_.vkCreateSemaphore || !vkDisp_.vkDestroySemaphore ||
+        !vkDisp_.vkGetSemaphoreCounterValue) {
         lane.broken = true;
         return;
     }
-    VkSemaphoreTypeCreateInfo stci{};
-    stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
-    stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-    stci.initialValue = 0;
-    VkSemaphoreCreateInfo sci{};
-    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    sci.pNext = &stci;
-    VkSemaphore sem = VK_NULL_HANDLE;
-    if (drv_->CreateSemaphore(device_, &sci, nullptr, &sem) != VK_SUCCESS ||
-        sem == VK_NULL_HANDLE) {
+    const vk::StructureChain<vk::SemaphoreCreateInfo, vk::SemaphoreTypeCreateInfo> sci{
+        vk::SemaphoreCreateInfo{},
+        vk::SemaphoreTypeCreateInfo{vk::SemaphoreType::eTimeline, 0},
+    };
+    auto res = device_.createSemaphoreUnique(sci.get<vk::SemaphoreCreateInfo>(), nullptr, vkDisp_);
+    if (res.result != vk::Result::eSuccess || !res.value) {
         lane.broken = true;
         return;
     }
-    lane.timelineSem = sem;
+    lane.timelineSem = std::move(res.value);
 }
 
 void SafetyClock::pollLaneLocked(QueueLane& lane) {
-    if (!lane.inFlight || lane.broken || lane.timelineSem == VK_NULL_HANDLE || !drv_ ||
-        !drv_->GetSemaphoreCounterValue)
+    if (!lane.inFlight || lane.broken || !lane.timelineSem || !device_ ||
+        !vkDisp_.vkGetSemaphoreCounterValue)
         return;
-    uint64_t doneVal = 0;
-    if (drv_->GetSemaphoreCounterValue(device_, lane.timelineSem, &doneVal) != VK_SUCCESS) return;
-    lane.safeIndex = std::max(lane.safeIndex, doneVal);
+    const auto res = device_.getSemaphoreCounterValue(*lane.timelineSem, vkDisp_);
+    if (res.result != vk::Result::eSuccess) return;
+    lane.safeIndex = std::max(lane.safeIndex, res.value);
     if (lane.safeIndex >= lane.lastSubmitIndex) {
         lane.inFlight = false;
         inFlight_.fetch_sub(1, std::memory_order_release);
@@ -106,45 +101,44 @@ void SafetyClock::idleLaneLocked(QueueLane& lane) {
     }
 }
 
-template <typename Fn> bool SafetyClock::withProbe(int qi, Fn&& fn) {
-    if (qi < 0) return false;
-    if (size_t(qi) < kFastSlots) {
-        QueueProbe* q = fastSlots_[size_t(qi)].load(std::memory_order_acquire);
+template <std::invocable<QueueProbeData&> Fn> bool SafetyClock::withProbe(ClockSlot qi, Fn&& fn) {
+    if (qi.value < kFastSlots) {
+        QueueProbe* q = fastSlots_[qi.value].load(std::memory_order_acquire);
         if (!q) return false;
-        std::lock_guard<std::mutex> qlk(q->mtx);
-        fn(*q);
+        auto st = q->state.lock();
+        fn(*st);
         return true;
     }
-    std::shared_lock<std::shared_mutex> slk(queuesMtx_);
-    if (size_t(qi) >= queues_.size()) return false;
-    QueueProbe& q = *queues_[size_t(qi)];
-    std::lock_guard<std::mutex> qlk(q.mtx);
-    fn(q);
+    TaggedSharedLock slk(queuesMtx_);
+    if (qi.value >= queues_.size()) return false;
+    auto st = queues_[qi.value]->state.lock();
+    fn(*st);
     return true;
 }
 
-template <typename Fn> bool SafetyClock::forEachProbe(Fn&& fn) {
+template <std::predicate<QueueProbeData&> Fn> bool SafetyClock::forEachProbe(Fn&& fn) {
     const uint32_t n = queueCount_.load(std::memory_order_acquire);
     if (n <= kFastSlots) {
         for (uint32_t i = 0; i < n; ++i) {
             QueueProbe* q = fastSlots_[i].load(std::memory_order_acquire);
             if (!q) continue;
-            std::lock_guard<std::mutex> qlk(q->mtx);
-            if (!fn(*q)) return false;
+            auto st = q->state.lock();
+            if (!fn(*st)) return false;
         }
         return true;
     }
-    std::shared_lock<std::shared_mutex> slk(queuesMtx_);
-    return std::all_of(queues_.begin(), queues_.end(), [&](const auto& q) {
-        std::lock_guard<std::mutex> qlk(q->mtx);
-        return fn(*q);
+    TaggedSharedLock slk(queuesMtx_);
+    return std::ranges::all_of(queues_, [&](const auto& q) {
+        auto st = q->state.lock();
+        return fn(*st);
     });
 }
 
-SafetySignal SafetyClock::beginSubmit(int qi, bool sparseActive, bool isSparseBind) {
+SafetySignal SafetyClock::beginSubmit(ClockSlot qi, bool sparseActive, SubmitLane submitLane) {
     if (!sparseActive) return {};
+    const bool isSparseBind = (submitLane == SubmitLane::SparseBind);
     SafetySignal sig{};
-    withProbe(qi, [&](QueueProbe& q) {
+    withProbe(qi, [&](QueueProbeData& q) {
         QueueLane& lane = isSparseBind ? q.sparse : q.submit;
         const uint64_t idx = index_.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (lane.pendingCalls == 0) {
@@ -156,17 +150,24 @@ SafetySignal SafetyClock::beginSubmit(int qi, bool sparseActive, bool isSparseBi
         lane.pendingCalls++;
         if (!isSparseBind && q.kind == QueueKind::SparseOnly) lane.broken = true;
         ensureLaneSemaphoreLocked(lane);
-        sig.semaphore = lane.broken ? VK_NULL_HANDLE : lane.timelineSem;
+        sig.semaphore = (lane.broken || !lane.timelineSem)
+                            ? VK_NULL_HANDLE
+                            : static_cast<VkSemaphore>(*lane.timelineSem);
         sig.value = idx;
     });
     return sig;
 }
 
-void SafetyClock::endSubmit(int qi, uint64_t submitIndex, bool succeeded, bool isSparseBind) {
+void SafetyClock::endSubmit(ClockSlot qi, uint64_t submitIndex, bool succeeded,
+                            SubmitLane submitLane) {
     if (submitIndex == 0) return;
-    withProbe(qi, [&](QueueProbe& q) {
+    const bool isSparseBind = (submitLane == SubmitLane::SparseBind);
+    withProbe(qi, [&](QueueProbeData& q) {
         QueueLane& lane = isSparseBind ? q.sparse : q.submit;
-        if (lane.pendingCalls > 0 && --lane.pendingCalls == 0) lane.pendingIndex = 0;
+        if (lane.pendingCalls > 0) {
+            lane.pendingCalls--;
+            if (lane.pendingCalls == 0) lane.pendingIndex = 0;
+        }
         if (succeeded) {
             lane.lastSubmitIndex = std::max(lane.lastSubmitIndex, submitIndex);
             if (!lane.inFlight && lane.safeIndex < lane.lastSubmitIndex) {
@@ -179,8 +180,8 @@ void SafetyClock::endSubmit(int qi, uint64_t submitIndex, bool succeeded, bool i
 
 void SafetyClock::poll() {
     if (inFlight_.load(std::memory_order_acquire) == 0) return;
-    if (!drv_ || !drv_->GetSemaphoreCounterValue) return;
-    forEachProbe([&](QueueProbe& q) {
+    if (!device_ || !vkDisp_.vkGetSemaphoreCounterValue) return;
+    forEachProbe([&](QueueProbeData& q) {
         pollLaneLocked(q.submit);
         pollLaneLocked(q.sparse);
         return true;
@@ -196,20 +197,20 @@ uint64_t SafetyClock::safeBound() {
         return true;
     };
     const bool ok =
-        forEachProbe([&](QueueProbe& q) { return checkLane(q.submit) && checkLane(q.sparse); });
+        forEachProbe([&](QueueProbeData& q) { return checkLane(q.submit) && checkLane(q.sparse); });
     return ok ? bound : 0;
 }
 
 void SafetyClock::allIdle() {
-    forEachProbe([&](QueueProbe& q) {
+    forEachProbe([&](QueueProbeData& q) {
         idleLaneLocked(q.submit);
         idleLaneLocked(q.sparse);
         return true;
     });
 }
 
-void SafetyClock::queueIdle(int qi) {
-    withProbe(qi, [&](QueueProbe& q) {
+void SafetyClock::queueIdle(ClockSlot qi) {
+    withProbe(qi, [&](QueueProbeData& q) {
         idleLaneLocked(q.submit);
         idleLaneLocked(q.sparse);
     });

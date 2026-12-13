@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "vkt_constants.h"
 #include "vkt_control.h"
@@ -12,22 +13,22 @@ namespace vktuning {
 
 // Per-frame telemetry snapshot fed into PeriodController on presentation completion.
 struct RateFeedback {
-    uint64_t wakeNs = 0;
-    uint64_t submitNs = 0;
-    uint64_t logicalTargetNs = 0;
-    uint64_t jitSleptNs = 0;
-    uint64_t dtNs = 0;
-    int64_t scanErrNs = 0;
-    uint64_t gpuDoneMonoNs = 0;
-    uint64_t effectiveHeadroomNs = 0;
+    MonoTime wake{};
+    MonoTime submit{};
+    MonoTime logicalTarget{};
+    Nanos jitSlept{0};
+    Nanos dt{0};
+    Nanos scanErr{0};
+    std::optional<MonoTime> gpuDoneMono;
+    Nanos effectiveHeadroom{0};
     uint32_t pipelineDepth = 1;
     bool useTargetTime = false;
     bool reanchoredLate = false;
     bool frameMissed = false;
     double gpuBusyFraction = 0.0;
-    uint64_t gpuFrameActiveNs = 0;
-    uint64_t gpuActiveEnvelopeNs = 0;
-    uint64_t gpuQueueDelayNs = 0;
+    Nanos gpuFrameActive{0};
+    Nanos gpuActiveEnvelope{0};
+    Nanos gpuQueueDelay{0};
     bool gpuValid = false;
 };
 
@@ -41,22 +42,20 @@ public:
 
     void reset();
     void updateBtrBounds(const DisplayVrrInfo& vrrInfo);
-    void initFromCeiling(uint64_t ceilNs);
-    void clampToCeiling(uint64_t ceilNs);
+    void initFromCeiling(Nanos ceilPeriod);
+    void clampToCeiling(Nanos ceilPeriod);
 
-    void update(const RateFeedback& fb, double ceilNs);
+    void update(const RateFeedback& fb, Nanos ceilPeriod);
 
-    double currentPeriodNs() const { return currentPeriodNs_; }
-    uint64_t periodFloorNs() const { return static_cast<uint64_t>(currentPeriodNs_); }
-    double currentTargetFps() const {
-        return currentPeriodNs_ > 0.0 ? (1e9 / currentPeriodNs_) : 0.0;
-    }
-    bool initialized() const { return periodInitialized_; }
-    bool inBtrZone() const { return btrRelay_.active(); }
-    uint64_t gpuActiveEmaNs() const { return gpuActiveEmaNs_; }
-    double lastBusyFraction() const { return lastBusyFraction_; }
-    uint64_t lastQueueDelayNs() const { return lastQueueDelayNs_; }
-    bool hasGpuMetrics() const { return hasGpuMetrics_; }
+    [[nodiscard]] NanosF currentPeriod() const { return currentPeriod_; }
+    [[nodiscard]] Nanos periodFloor() const { return std::chrono::floor<Nanos>(currentPeriod_); }
+    [[nodiscard]] double currentTargetFps() const { return periodToHz(currentPeriod_); }
+    [[nodiscard]] bool initialized() const { return periodInitialized_; }
+    [[nodiscard]] bool inBtrZone() const { return btrRelay_.active(); }
+    [[nodiscard]] Nanos gpuActiveEma() const { return gpuActiveEma_; }
+    [[nodiscard]] double lastBusyFraction() const { return lastBusyFraction_; }
+    [[nodiscard]] Nanos lastQueueDelay() const { return lastQueueDelay_; }
+    [[nodiscard]] bool hasGpuMetrics() const { return hasGpuMetrics_; }
 
 private:
     struct DeliveryState {
@@ -67,28 +66,28 @@ private:
     };
 
     struct DemandTarget {
-        double desiredNs = 0.0;
-        double unconstrainedNs = 0.0;
+        NanosF desired{0};
+        NanosF unconstrained{0};
         bool fastMove = false;
     };
 
     DeliveryState assessDelivery(const RateFeedback& fb);
-    DemandTarget computeDemand(const DeliveryState& dlv, const RateFeedback& fb, double ceilNs);
+    DemandTarget computeDemand(const DeliveryState& dlv, const RateFeedback& fb, NanosF ceilPeriod);
 
-    double currentPeriodNs_ = 0.0;
+    NanosF currentPeriod_{0};
     bool periodInitialized_ = false;
 
     RobbinsMonroCeiling utilizationCap_{};
-    DelayQueueRegulator queueReg_{};
+    DelayQueueRegulator<Nanos> queueReg_{};
     ConfirmLatch deliveryLatch_{};
-    SchmittBand btrRelay_{};
-    SlewLimiter periodSlew_{};
-    RollingRing<uint64_t, kDtWindow> recentDt_{};
+    SchmittBand<NanosF> btrRelay_{};
+    SlewLimiter<NanosF> periodSlew_{};
+    RollingRing<Nanos, kDtWindow> recentDt_{};
 
-    uint64_t gpuActiveEmaNs_ = 0;
+    Nanos gpuActiveEma_{0};
     bool hasGpuActiveEma_ = false;
     double lastBusyFraction_ = 0.0;
-    uint64_t lastQueueDelayNs_ = 0;
+    Nanos lastQueueDelay_{0};
     bool hasGpuMetrics_ = false;
 };
 

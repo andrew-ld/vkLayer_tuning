@@ -3,14 +3,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <vulkan/vulkan.h>
 
 #include "vkt_constants.h"
 
 namespace vktuning {
-
-// Monotonic host clock in nanoseconds (CLOCK_MONOTONIC).
-uint64_t monoNowNs();
 
 struct CpuWaitInfo {
     bool hasRdtscp = false;
@@ -24,53 +22,57 @@ inline void cpuPause() {
 }
 
 // Serializing hardware timestamp counter read (requires CpuWaitInfo::hasRdtscp).
-inline uint64_t readTscP() {
+[[nodiscard]] inline uint64_t readTscP() {
     uint32_t lo = 0;
     uint32_t hi = 0;
     uint32_t aux = 0;
     asm volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux) : : "memory");
     (void)aux;
-    return (uint64_t(hi) << 32) | uint64_t(lo);
+    return (static_cast<uint64_t>(hi) << 32u) | lo;
 }
 
-inline uint64_t nsToTscTicks(uint64_t ns, uint64_t scaleQ32) {
-    return static_cast<uint64_t>((static_cast<unsigned __int128>(ns) * scaleQ32) >> 32);
+__extension__ using u128 = unsigned __int128;
+
+[[nodiscard]] inline uint64_t nsToTscTicks(Nanos dur, uint64_t scaleQ32) {
+    const uint64_t ns = toNsU64(dur);
+    return static_cast<uint64_t>((static_cast<u128>(ns) * scaleQ32) >> 32u);
 }
 
-const CpuWaitInfo& cpuWaitInfo();
-uint64_t tscScaleQ32();
+[[nodiscard]] const CpuWaitInfo& cpuWaitInfo();
+[[nodiscard]] uint64_t tscScaleQ32();
 
 // Converts 64-bit device timestamp ticks and QUEUE_OPERATIONS_END timestamps into
-// CLOCK_MONOTONIC nanoseconds using signed deltas (zero unsigned underflow on recalibration).
+// CLOCK_MONOTONIC timestamps using signed deltas (zero unsigned underflow on recalibration).
 struct CalibratedClock {
-    float timestampPeriod = 1.0f;
+    double timestampPeriod = 1.0;
     uint64_t refDevTick = 0;
     uint64_t refDevNs = 0;
-    uint64_t refMonoNs = 0;
-    uint64_t lastCalibNs = 0;
+    MonoTime refMono{};
+    MonoTime lastCalib{};
     bool valid = false;
 
-    void init(float period) {
-        timestampPeriod = period > 0.0f ? period : 1.0f;
+    void init(double period) {
+        timestampPeriod = period > 0.0 ? period : 1.0;
         refDevTick = 0;
         refDevNs = 0;
-        refMonoNs = 0;
+        refMono = MonoTime{};
         valid = false;
-        lastCalibNs = 0;
+        lastCalib = MonoTime{};
     }
 
-    bool needsRefresh(uint64_t nowNs) const {
-        return !valid || nowNs < lastCalibNs || (nowNs - lastCalibNs) >= kCalibRefreshIntervalNs;
+    [[nodiscard]] bool needsRefresh(MonoTime now) const {
+        return !valid || now < lastCalib || (now - lastCalib) >= kCalibRefreshInterval;
     }
 
-    // devTick = raw VK_TIME_DOMAIN_DEVICE_KHR sample; monoNs = CLOCK_MONOTONIC sample.
-    void update(uint64_t devTick, uint64_t monoNs, uint64_t maxDeviationNs, uint64_t nowNs);
+    // devTick = raw VK_TIME_DOMAIN_DEVICE_KHR sample; mono = CLOCK_MONOTONIC sample.
+    void update(uint64_t devTick, MonoTime mono, Nanos maxDeviation, MonoTime now);
 
-    // Converts a raw GPU timestamp query tick (VK_TIME_DOMAIN_DEVICE_KHR) to CLOCK_MONOTONIC ns.
-    uint64_t deviceTickToMono(uint64_t devTick) const;
+    // Converts a raw GPU timestamp query tick (VK_TIME_DOMAIN_DEVICE_KHR) to CLOCK_MONOTONIC.
+    [[nodiscard]] std::optional<MonoTime> deviceTickToMono(uint64_t devTick) const;
 
-    // Converts a VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT timestamp to CLOCK_MONOTONIC ns.
-    uint64_t queueEndToMono(uint64_t rawQueueEndNs, VkTimeDomainKHR domain) const;
+    // Converts a VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT timestamp to CLOCK_MONOTONIC.
+    [[nodiscard]] std::optional<MonoTime> queueEndToMono(uint64_t rawQueueEndNs,
+                                                         VkTimeDomainKHR domain) const;
 };
 
 // Hybrid absolute-time sleeper: clock_nanosleep(TIMER_ABSTIME) with 1 ns timer slack for the
@@ -79,18 +81,22 @@ struct CalibratedClock {
 // Lock-free: all tuning state uses relaxed atomics on a single isolated cache line.
 class alignas(64) AdaptiveSleeper {
 public:
-    void configure(uint64_t spinUs);
-    void sleepUntil(uint64_t targetNs, const std::atomic<bool>* cancel = nullptr);
+    void configure(Micros spin);
+    void sleepUntil(MonoTime target, const std::atomic<bool>* cancel = nullptr);
 
     // Pure math helper exposed for deterministic host unit tests.
-    void recordSleepOvershoot(uint64_t overshootNs);
+    void recordSleepOvershoot(Nanos overshoot);
 
-    uint64_t observedSpinNs() const { return currentSpinNs_.load(std::memory_order_relaxed); }
+    [[nodiscard]] Nanos observedSpin() const {
+        return currentSpin_.load(std::memory_order_relaxed);
+    }
 
 private:
-    std::atomic<uint64_t> baseSpinNs_{kDefaultPaceSpinUs * kUs};
-    std::atomic<uint64_t> currentSpinNs_{kDefaultPaceSpinUs * kUs};
-    std::atomic<uint64_t> emaOvershootNs_{kSleeperDefaultOvershootNs};
+    static_assert(std::atomic<Nanos>::is_always_lock_free);
+
+    std::atomic<Nanos> baseSpin_{kDefaultPaceSpin};
+    std::atomic<Nanos> currentSpin_{kDefaultPaceSpin};
+    std::atomic<Nanos> emaOvershoot_{kSleeperDefaultOvershoot};
 };
 
 } // namespace vktuning

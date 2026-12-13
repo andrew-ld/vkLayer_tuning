@@ -1,21 +1,16 @@
 // vkt_hud_input.cpp -- single-key HUD toggle state machine and Wayland input bridge.
 #include "vkt_hud_input.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <print>
 
 namespace vktuning {
 
 // --------------------------------------------------------------- HudKeyState
 
-void HudKeyState::onEnter(const uint32_t* pressedKeys, size_t count) {
-    held_ = false;
-    if (!pressedKeys) return;
-    for (size_t i = 0; i < count; ++i) {
-        if (pressedKeys[i] == toggleKey_) {
-            held_ = true;
-            return;
-        }
-    }
+void HudKeyState::onEnter(std::span<const uint32_t> pressedKeys) {
+    held_ = std::ranges::contains(pressedKeys, toggleKey_);
 }
 
 void HudKeyState::onLeave() {
@@ -39,16 +34,23 @@ bool HudKeyState::onKey(uint32_t key, uint32_t state) {
 // ------------------------------------------------------------------ HudInput
 
 HudInput::HudInput()
-    : wayland_(WaylandKeyCallbacks{&HudInput::handleEnter, &HudInput::handleLeave,
-                                   &HudInput::handleKey, this}) {}
+    : wayland_(WaylandKeyCallbacks{
+          .onEnter =
+              [this](uint64_t seatId, std::span<const uint32_t> pressedKeys) {
+                  handleEnter(seatId, pressedKeys);
+              },
+          .onLeave = [this](uint64_t seatId) { handleLeave(seatId); },
+          .onKey = [this](uint64_t seatId, uint32_t key,
+                          uint32_t state) { handleKey(seatId, key, state); },
+      }) {}
 
 HudInput::~HudInput() {
     destroyAll();
 }
 
-void HudInput::configure(uint32_t toggleKey, bool logEnabled) {
-    toggleKey_.store(toggleKey > 0 ? toggleKey : kDefaultHudToggleKey, std::memory_order_relaxed);
-    logEnabled_.store(logEnabled, std::memory_order_relaxed);
+void HudInput::configure(uint32_t key, bool enableLog) {
+    toggleKey_.store(key > 0 ? key : kDefaultHudToggleKey, std::memory_order_relaxed);
+    logEnabled_.store(enableLog, std::memory_order_relaxed);
 }
 
 void HudInput::onWaylandSurfaceCreated(VkSurfaceKHR surface, wl_display* display) {
@@ -67,23 +69,20 @@ void HudInput::destroyAll() {
     wayland_.destroyAll();
 }
 
-void HudInput::handleEnter(void* user, uint64_t seatId, const uint32_t* pressedKeys, size_t count) {
-    auto* self = static_cast<HudInput*>(user);
-    HudKeyState& ks = self->seats_[seatId];
-    ks.setToggleKey(self->toggleKey_.load(std::memory_order_relaxed));
-    ks.onEnter(pressedKeys, count);
+void HudInput::handleEnter(uint64_t seatId, std::span<const uint32_t> pressedKeys) {
+    HudKeyState& ks = seats_[seatId];
+    ks.setToggleKey(toggleKey_.load(std::memory_order_relaxed));
+    ks.onEnter(pressedKeys);
 }
 
-void HudInput::handleLeave(void* user, uint64_t seatId) {
-    auto* self = static_cast<HudInput*>(user);
-    self->seats_.erase(seatId);
+void HudInput::handleLeave(uint64_t seatId) {
+    seats_.erase(seatId);
 }
 
-void HudInput::handleKey(void* user, uint64_t seatId, uint32_t key, uint32_t state) {
-    auto* self = static_cast<HudInput*>(user);
-    HudKeyState& ks = self->seats_[seatId];
-    ks.setToggleKey(self->toggleKey_.load(std::memory_order_relaxed));
-    if (ks.onKey(key, state)) self->toggleVisibility();
+void HudInput::handleKey(uint64_t seatId, uint32_t key, uint32_t state) {
+    HudKeyState& ks = seats_[seatId];
+    ks.setToggleKey(toggleKey_.load(std::memory_order_relaxed));
+    if (ks.onKey(key, state)) toggleVisibility();
 }
 
 void HudInput::toggleVisibility() {
@@ -93,7 +92,7 @@ void HudInput::toggleVisibility() {
     }
     const bool nowVisible = !prev;
     if (logEnabled_.load(std::memory_order_relaxed))
-        std::fprintf(stderr, "[vkLayer_tuning] hud: %s\n", nowVisible ? "visible" : "hidden");
+        std::println(stderr, "[vkLayer_tuning] hud: {}", nowVisible ? "visible" : "hidden");
 }
 
 } // namespace vktuning

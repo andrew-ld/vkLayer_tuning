@@ -3,7 +3,10 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
+#include <format>
+#include <fstream>
+#include <string>
+#include <string_view>
 
 #include "vkt_util.h"
 
@@ -11,10 +14,16 @@ namespace vktuning {
 
 namespace {
 
-int formatCacheStats(const DeviceState* ds, char* out, size_t n) {
-    const Stats& st = ds->stats;
-    uint64_t memAllocs = 0, memFrees = 0, sparseCalls = 0, sparseSubmitted = 0;
-    uint64_t sparseSkipped = 0, sparseFastPath = 0, sparseOpsDropped = 0, sparseOpsIn = 0;
+std::string formatCacheStats(const DeviceState& ds) {
+    const Stats& st = ds.stats;
+    uint64_t memAllocs = 0;
+    uint64_t memFrees = 0;
+    uint64_t sparseCalls = 0;
+    uint64_t sparseSubmitted = 0;
+    uint64_t sparseSkipped = 0;
+    uint64_t sparseFastPath = 0;
+    uint64_t sparseOpsDropped = 0;
+    uint64_t sparseOpsIn = 0;
     for (const HotStatStripe& s : st.hot) {
         memAllocs += loadRelaxed(s.memAllocs);
         memFrees += loadRelaxed(s.memFrees);
@@ -28,92 +37,80 @@ int formatCacheStats(const DeviceState* ds, char* out, size_t n) {
     const uint64_t relOps = loadRelaxed(st.sparseRelOps);
     const uint64_t relTiles = loadRelaxed(st.sparseRelTiles);
     const uint64_t relCoalesced = subSat(relTiles, relOps);
-    return snprintf(
-        out, n,
-        "mem.allocs=%llu mem.uncacheable=%llu mem.frees=%llu mem.poolHits=%llu "
-        "mem.poolBestFit=%llu mem.poolHitMB=%llu "
-        "mem.pooled=%llu mem.evicted=%llu mem.evictedMB=%llu mem.evictBatches=%llu "
-        "mem.evictMulti=%llu mem.evictMaxBatch=%llu mem.evictDeferred=%llu mem.oomRetries=%llu "
-        "mem.poolMB=%llu mem.poolPeakMB=%llu mem.hostHits=%llu mem.hostMB=%llu "
-        "mem.hostPeakMB=%llu mem.maps=%llu mem.mapHits=%llu mem.unmapSkip=%llu | "
-        "sparse.calls=%llu sparse.submitted=%llu sparse.skipped=%llu sparse.fastPath=%llu "
-        "sparse.opsIn=%llu sparse.opsDropped=%llu sparse.opsCoalesced=%llu "
-        "sparse.unbindsDeferred=%llu sparse.relBatches=%llu sparse.relTiles=%llu "
-        "sparse.relOps=%llu sparse.relCoalesced=%llu sparse.relDeferred=%llu sparse.relMB=%llu "
-        "sparse.relWaits=%llu sparse.compactions=%llu sparse.retainedMB=%llu "
-        "sparse.retainedPeakMB=%llu sparse.relPending=%llu | "
-        "res.creates=%llu res.destroys=%llu res.cacheHits=%llu res.destroyDeferred=%llu "
-        "res.trackerMissing=%llu res.trackerInvalidations=%llu | "
-        "sync.fenceCreates=%llu sync.fenceHits=%llu sync.fencePooled=%llu",
-        asUll(memAllocs), asUll(loadRelaxed(st.memUncacheable)), asUll(memFrees),
-        asUll(loadRelaxed(st.memPoolHits)), asUll(loadRelaxed(st.memPoolBestFit)),
-        asUll(loadRelaxed(st.memPoolHitBytes) >> 20), asUll(loadRelaxed(st.memPooled)),
-        asUll(loadRelaxed(st.memEvicted)), asUll(loadRelaxed(st.memEvictedBytes) >> 20),
-        asUll(loadRelaxed(st.memEvictBatches)), asUll(loadRelaxed(st.memEvictMulti)),
-        asUll(loadRelaxed(st.memEvictMaxBatch)), asUll(loadRelaxed(st.memEvictDeferred)),
-        asUll(loadRelaxed(st.memOomRetries)), asUll(loadRelaxed(ds->quarantineBytes) >> 20),
-        asUll(loadRelaxed(st.memPoolPeakBytes) >> 20), asUll(loadRelaxed(st.memHostPoolHits)),
-        asUll(loadRelaxed(ds->hostPoolBytes) >> 20), asUll(loadRelaxed(st.memHostPeakBytes) >> 20),
-        asUll(loadRelaxed(st.memMaps)), asUll(loadRelaxed(st.memMapHits)),
-        asUll(loadRelaxed(st.memUnmapSkipped)), asUll(sparseCalls), asUll(sparseSubmitted),
-        asUll(sparseSkipped), asUll(sparseFastPath), asUll(sparseOpsIn), asUll(sparseOpsDropped),
-        asUll(loadRelaxed(st.sparseOpsCoalesced)), asUll(loadRelaxed(st.sparseUnbindsDeferred)),
-        asUll(loadRelaxed(st.sparseRelBatches)), asUll(relTiles), asUll(relOps),
-        asUll(relCoalesced), asUll(loadRelaxed(st.sparseRelDeferred)),
-        asUll(loadRelaxed(st.sparseRelBytes) >> 20), asUll(loadRelaxed(st.sparseRelWaits)),
-        asUll(loadRelaxed(st.sparseCompactions)), asUll(loadRelaxed(ds->retainedBytesAtomic) >> 20),
-        asUll(loadRelaxed(st.sparseRetainedPeakBytes) >> 20),
-        asUll(loadRelaxed(ds->pendingReleaseCount)), asUll(loadRelaxed(st.resCreates)),
-        asUll(loadRelaxed(st.resDestroys)), asUll(loadRelaxed(st.resCacheHits)),
-        asUll(loadRelaxed(st.resDestroyDeferred)), asUll(loadRelaxed(st.resTrackerMissing)),
-        asUll(loadRelaxed(st.resTrackerInvalidations)), asUll(loadRelaxed(st.fenceCreates)),
-        asUll(loadRelaxed(st.fencePoolHits)), asUll(loadRelaxed(st.fencePooled)));
+    return std::format(
+        "mem.allocs={} mem.uncacheable={} mem.frees={} mem.poolHits={} "
+        "mem.poolBestFit={} mem.poolHitMB={} "
+        "mem.pooled={} mem.evicted={} mem.evictedMB={} mem.evictBatches={} "
+        "mem.evictMulti={} mem.evictMaxBatch={} mem.evictDeferred={} mem.oomRetries={} "
+        "mem.poolMB={} mem.poolPeakMB={} mem.hostHits={} mem.hostMB={} "
+        "mem.hostPeakMB={} mem.maps={} mem.mapHits={} mem.unmapSkip={} | "
+        "sparse.calls={} sparse.submitted={} sparse.skipped={} sparse.fastPath={} "
+        "sparse.opsIn={} sparse.opsDropped={} sparse.opsCoalesced={} "
+        "sparse.unbindsDeferred={} sparse.relBatches={} sparse.relTiles={} "
+        "sparse.relOps={} sparse.relCoalesced={} sparse.relDeferred={} sparse.relMB={} "
+        "sparse.relWaits={} sparse.compactions={} sparse.retainedMB={} "
+        "sparse.retainedPeakMB={} sparse.relPending={} | "
+        "res.creates={} res.destroys={} res.cacheHits={} res.destroyDeferred={} "
+        "res.trackerMissing={} res.trackerInvalidations={} | "
+        "sync.fenceCreates={} sync.fenceHits={} sync.fencePooled={}",
+        memAllocs, loadRelaxed(st.memUncacheable), memFrees, loadRelaxed(st.memPoolHits),
+        loadRelaxed(st.memPoolBestFit), loadRelaxed(st.memPoolHitBytes) >> 20u,
+        loadRelaxed(st.memPooled), loadRelaxed(st.memEvicted),
+        loadRelaxed(st.memEvictedBytes) >> 20u, loadRelaxed(st.memEvictBatches),
+        loadRelaxed(st.memEvictMulti), loadRelaxed(st.memEvictMaxBatch),
+        loadRelaxed(st.memEvictDeferred), loadRelaxed(st.memOomRetries),
+        loadRelaxed(ds.mem.quarantineBytes) >> 20u, loadRelaxed(st.memPoolPeakBytes) >> 20u,
+        loadRelaxed(st.memHostPoolHits), loadRelaxed(ds.mem.hostPoolBytes) >> 20u,
+        loadRelaxed(st.memHostPeakBytes) >> 20u, loadRelaxed(st.memMaps),
+        loadRelaxed(st.memMapHits), loadRelaxed(st.memUnmapSkipped), sparseCalls, sparseSubmitted,
+        sparseSkipped, sparseFastPath, sparseOpsIn, sparseOpsDropped,
+        loadRelaxed(st.sparseOpsCoalesced), loadRelaxed(st.sparseUnbindsDeferred),
+        loadRelaxed(st.sparseRelBatches), relTiles, relOps, relCoalesced,
+        loadRelaxed(st.sparseRelDeferred), loadRelaxed(st.sparseRelBytes) >> 20u,
+        loadRelaxed(st.sparseRelWaits), loadRelaxed(st.sparseCompactions),
+        loadRelaxed(ds.sparse.retainedBytesAtomic) >> 20u,
+        loadRelaxed(st.sparseRetainedPeakBytes) >> 20u, loadRelaxed(ds.sparse.pendingReleaseCount),
+        loadRelaxed(st.resCreates), loadRelaxed(st.resDestroys), loadRelaxed(st.resCacheHits),
+        loadRelaxed(st.resDestroyDeferred), loadRelaxed(st.resTrackerMissing),
+        loadRelaxed(st.resTrackerInvalidations), loadRelaxed(st.fenceCreates),
+        loadRelaxed(st.fencePoolHits), loadRelaxed(st.fencePooled));
 }
 
-void formatPacerStats(const DeviceState* ds, const PacerStatsSnapshot& ps, char* out, size_t n) {
-    const int wrote = snprintf(
-        out, n,
-        " | pace.fps=%.2f pace.targetFps=%.2f pace.gpuBusy=%.1f%% pace.gpuActive=%.3fms "
-        "pace.gpuQueueDelay=%lluus pace.ftAvg=%.3fms pace.ftP99=%.3fms pace.ftMax=%.3fms "
-        "pace.ftJitter=%lluus pace.workAvg=%.3fms pace.workEnv=%.3fms pace.headroom=%.3fms "
-        "pace.scanErr=%lldus pace.compBias=%lldus pace.jitDelay=%.3fms pace.spinTail=%lluus "
-        "pace.depth=%u pace.vrr=%d pace.vrrHz=%.0f-%.0f pace.btr=%d pace.missed=%llu "
-        "pace.reanchors=%llu",
-        ps.actualFps, ps.targetFps, ps.gpuBusyPct, double(ps.gpuActiveAvgNs) * 1e-6,
-        asUll(ps.gpuQueueDelayNs / 1000), double(ps.ftAvgNs) * 1e-6, double(ps.ftP99Ns) * 1e-6,
-        double(ps.ftMaxNs) * 1e-6, asUll(ps.ftJitterNs / 1000), double(ps.gpuWorkAvgNs) * 1e-6,
-        double(ps.workEnvelopeNs) * 1e-6, double(ps.compositorHeadroomNs) * 1e-6,
-        static_cast<long long>(ps.scanErrAvgNs / 1000),
-        static_cast<long long>(ps.compositorBiasNs / 1000), double(ps.jitDelayAvgNs) * 1e-6,
-        asUll(ps.spinTailNs / 1000), ps.pipelineDepth, int(ps.vrrActive), ps.minVrrHz, ps.maxVrrHz,
-        int(ps.btrActive), asUll(ps.missedTargets), asUll(ps.reanchors));
-    const uint64_t tsDropped = ds->pacer.gpuTracker.droppedSubmits();
-    if (tsDropped > 0 && wrote > 0 && size_t(wrote) < n)
-        snprintf(out + wrote, n - size_t(wrote), " pace.tsDropped=%llu", asUll(tsDropped));
+void appendPacerStats(const DeviceState& ds, const PacerStatsSnapshot& ps, std::string& out) {
+    out += std::format(
+        " | pace.fps={:.2f} pace.targetFps={:.2f} pace.gpuBusy={:.1f}% pace.gpuActive={:.3f}ms "
+        "pace.gpuQueueDelay={}us pace.ftAvg={:.3f}ms pace.ftP99={:.3f}ms pace.ftMax={:.3f}ms "
+        "pace.ftJitter={}us pace.workAvg={:.3f}ms pace.workEnv={:.3f}ms pace.headroom={:.3f}ms "
+        "pace.scanErr={}us pace.compBias={}us pace.jitDelay={:.3f}ms pace.spinTail={}us "
+        "pace.depth={} pace.vrr={} pace.vrrHz={:.0f}-{:.0f} pace.btr={} pace.missed={} "
+        "pace.reanchors={}",
+        ps.actualFps, ps.targetFps, ps.gpuBusyPct, toMsF64(ps.gpuActiveAvg),
+        toUsI64(ps.gpuQueueDelay), toMsF64(ps.ftAvg), toMsF64(ps.ftP99), toMsF64(ps.ftMax),
+        toUsI64(ps.ftJitter), toMsF64(ps.gpuWorkAvg), toMsF64(ps.workEnvelope),
+        toMsF64(ps.compositorHeadroom), toUsI64(ps.scanErrAvg), toUsI64(ps.compositorBias),
+        toMsF64(ps.jitDelayAvg), toUsI64(ps.spinTail), ps.pipelineDepth, ps.vrrActive ? 1 : 0,
+        ps.minVrrHz, ps.maxVrrHz, ps.btrActive ? 1 : 0, ps.missedTargets, ps.reanchors);
+    const uint64_t tsDropped = ds.pacer.gpuTracker.droppedSubmits();
+    if (tsDropped > 0) out += std::format(" pace.tsDropped={}", tsDropped);
 }
 
 // Appends one line; failures are ignored.  The frame number orders lines, so no clock is read.
-void appendStatsFile(const DeviceState* ds, uint64_t frame, const char* line) {
-    if (!ds->cfg.statsFile || ds->cfg.statsFilePath.empty()) return;
-    FILE* f = fopen(ds->cfg.statsFilePath.c_str(), "a");
+void appendStatsFile(const DeviceState& ds, uint64_t frame, std::string_view line) {
+    if (!ds.cfg.log.statsFile || ds.cfg.log.statsFilePath.empty()) return;
+    std::ofstream f(ds.cfg.log.statsFilePath, std::ios::app);
     if (!f) return;
-    fprintf(f, "pid=%ld vkdevice=%p frame=%llu %s\n", currentPid(),
-            static_cast<const void*>(ds->device), asUll(frame), line);
-    fclose(f);
+    f << std::format("pid={} vkdevice={:#x} frame={} {}\n", currentPid(), keyOf(ds.device), frame,
+                     line);
 }
 
 } // namespace
 
-// Called at device exit and every cfg.statsEveryFrames presents.
-void deviceReport(DeviceState* ds) {
-    if (!ds) return;
-    char line[4096];
-    const int pos = formatCacheStats(ds, line, sizeof(line));
-    PacerStatsSnapshot ps{};
-    if (pos > 0 && size_t(pos) < sizeof(line) && dGetPacerStats(ds, &ps))
-        formatPacerStats(ds, ps, line + pos, sizeof(line) - size_t(pos));
-    const uint64_t frame = loadRelaxed(ds->frames);
-    logMsg(ds->cfg, "stats: frame=%llu %s", asUll(frame), line);
+// Called at device exit and every cfg.log.statsEveryFrames presents.
+void deviceReport(DeviceState& ds) {
+    std::string line = formatCacheStats(ds);
+    if (const auto ps = dGetPacerStats(ds)) appendPacerStats(ds, *ps, line);
+    const uint64_t frame = loadRelaxed(ds.frames);
+    logMsg(ds.cfg, "stats: frame={} {}", frame, line);
     appendStatsFile(ds, frame, line);
 }
 

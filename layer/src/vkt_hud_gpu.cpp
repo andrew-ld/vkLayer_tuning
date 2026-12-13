@@ -2,6 +2,10 @@
 #include "vkt_hud_gpu.h"
 
 #include <algorithm>
+#include <array>
+#include <ranges>
+#include <span>
+#include <utility>
 
 #include "vkt_device.h"
 #include "vkt_instance.h"
@@ -27,188 +31,143 @@ bool hasRequiredHudDriverFns(const DriverFns& d) {
            d.CmdPushConstants && d.CmdSetViewport && d.CmdSetScissor && d.CmdDraw;
 }
 
-uint32_t findDeviceLocalMemoryType(const VkPhysicalDeviceMemoryProperties& memProps,
-                                   uint32_t typeBits) {
+[[nodiscard]] std::optional<uint32_t>
+findDeviceLocalMemoryType(const VkPhysicalDeviceMemoryProperties& memProps, uint32_t typeBits) {
     for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
         if ((typeBits & (1u << i)) &&
             (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
             return i;
     }
-    return UINT32_MAX;
+    return std::nullopt;
 }
 
-bool waitTimeline(DeviceState* ds, VkSemaphore sem, uint64_t value) {
-    if (sem == VK_NULL_HANDLE || value == 0) return true;
-    VkSemaphoreWaitInfo wi{};
-    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-    wi.semaphoreCount = 1;
-    wi.pSemaphores = &sem;
-    wi.pValues = &value;
-    return ds->drv.WaitSemaphores(ds->device, &wi, UINT64_MAX) == VK_SUCCESS;
+bool waitTimeline(DeviceState& ds, vk::Semaphore sem, uint64_t value) {
+    if (!sem || value == 0) return true;
+    const vk::SemaphoreWaitInfo wi{{}, 1, &sem, &value};
+    return ds.vkDevice().waitSemaphores(wi, UINT64_MAX, ds.vkDisp) == vk::Result::eSuccess;
 }
 
-void destroyDevicePipelines(DeviceState* ds, HudDeviceState* hud) {
-    if (hud->pipelineLayout != VK_NULL_HANDLE) {
-        ds->drv.DestroyPipelineLayout(ds->device, hud->pipelineLayout, nullptr);
-        hud->pipelineLayout = VK_NULL_HANDLE;
-    }
-    if (hud->descSetLayout != VK_NULL_HANDLE) {
-        ds->drv.DestroyDescriptorSetLayout(ds->device, hud->descSetLayout, nullptr);
-        hud->descSetLayout = VK_NULL_HANDLE;
-    }
-    if (hud->vertMod != VK_NULL_HANDLE) {
-        ds->drv.DestroyShaderModule(ds->device, hud->vertMod, nullptr);
-        hud->vertMod = VK_NULL_HANDLE;
-    }
-    if (hud->fragMod != VK_NULL_HANDLE) {
-        ds->drv.DestroyShaderModule(ds->device, hud->fragMod, nullptr);
-        hud->fragMod = VK_NULL_HANDLE;
-    }
-    hud->pipelineReady = false;
+void destroyDevicePipelines(HudDeviceState& hud) VKT_REQUIRES(hud.pipelineMtx) {
+    hud.pipelineLayout.reset();
+    hud.descSetLayout.reset();
+    hud.vertMod.reset();
+    hud.fragMod.reset();
+    hud.pipelineReady = false;
 }
 
-bool ensureDevicePipelinesLocked(DeviceState* ds, HudDeviceState* hud) {
-    if (hud->pipelineReady) return true;
+bool ensureDevicePipelinesLocked(DeviceState& ds, HudDeviceState& hud)
+    VKT_REQUIRES(hud.pipelineMtx) {
+    if (hud.pipelineReady) return true;
 
     const CompiledShader& vs = shaderHudVert();
     const CompiledShader& fs = shaderHudFrag();
-    if (!vs.valid || !fs.valid) {
-        logMsg(ds->cfg, "hud: runtime shader compilation failed (vert='%s', frag='%s')",
-               vs.error.c_str(), fs.error.c_str());
+    if (!vs || !fs) {
+        logMsg(ds.cfg, "hud: runtime shader compilation failed (vert='{}', frag='{}')",
+               vs ? std::string_view{} : std::string_view(vs.error()),
+               fs ? std::string_view{} : std::string_view(fs.error()));
         return false;
     }
 
-    hud->vertMod = createShaderModule(ds->drv.CreateShaderModule, ds->device, vs);
-    hud->fragMod = createShaderModule(ds->drv.CreateShaderModule, ds->device, fs);
-    if (hud->vertMod == VK_NULL_HANDLE || hud->fragMod == VK_NULL_HANDLE) {
-        destroyDevicePipelines(ds, hud);
+    hud.vertMod = createOwnedShaderModule(ds.vkDevice(), ds.vkDisp, vs);
+    hud.fragMod = createOwnedShaderModule(ds.vkDevice(), ds.vkDisp, fs);
+    if (!hud.vertMod || !hud.fragMod) {
+        destroyDevicePipelines(hud);
         return false;
     }
 
     // Push-descriptor sampled image binding (samplerless texelFetch, zero VkSampler).
-    VkDescriptorSetLayoutBinding binding{};
-    binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-
-    VkDescriptorSetLayoutCreateInfo dslCi{};
-    dslCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslCi.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
-    dslCi.bindingCount = 1;
-    dslCi.pBindings = &binding;
-    if (ds->drv.CreateDescriptorSetLayout(ds->device, &dslCi, nullptr, &hud->descSetLayout) !=
-        VK_SUCCESS) {
-        destroyDevicePipelines(ds, hud);
+    const vk::DescriptorSetLayoutBinding binding{0, vk::DescriptorType::eSampledImage, 1,
+                                                 vk::ShaderStageFlagBits::eFragment};
+    const vk::DescriptorSetLayoutCreateInfo dslCi{
+        vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor, 1, &binding};
+    auto dslRes = ds.vkDevice().createDescriptorSetLayoutUnique(dslCi, nullptr, ds.vkDisp);
+    if (dslRes.result != vk::Result::eSuccess) {
+        destroyDevicePipelines(hud);
         return false;
     }
+    hud.descSetLayout = std::move(dslRes.value);
 
-    VkPushConstantRange pcRange{};
-    pcRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    pcRange.offset = 0;
-    pcRange.size = sizeof(HudPushConstants);
-
-    VkPipelineLayoutCreateInfo plCi{};
-    plCi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plCi.setLayoutCount = 1;
-    plCi.pSetLayouts = &hud->descSetLayout;
-    plCi.pushConstantRangeCount = 1;
-    plCi.pPushConstantRanges = &pcRange;
-    if (ds->drv.CreatePipelineLayout(ds->device, &plCi, nullptr, &hud->pipelineLayout) !=
-        VK_SUCCESS) {
-        destroyDevicePipelines(ds, hud);
+    const vk::PushConstantRange pcRange{vk::ShaderStageFlagBits::eVertex |
+                                            vk::ShaderStageFlagBits::eFragment,
+                                        0, sizeof(HudPushConstants)};
+    const vk::DescriptorSetLayout dsl = *hud.descSetLayout;
+    const vk::PipelineLayoutCreateInfo plCi{{}, 1, &dsl, 1, &pcRange};
+    auto plRes = ds.vkDevice().createPipelineLayoutUnique(plCi, nullptr, ds.vkDisp);
+    if (plRes.result != vk::Result::eSuccess) {
+        destroyDevicePipelines(hud);
         return false;
     }
+    hud.pipelineLayout = std::move(plRes.value);
 
-    hud->pipelineReady = true;
+    hud.pipelineReady = true;
     return true;
 }
 
-void destroyHudTexture(DeviceState* ds, HudTexture& tex) {
-    if (tex.view != VK_NULL_HANDLE) {
-        ds->drv.DestroyImageView(ds->device, tex.view, nullptr);
-        tex.view = VK_NULL_HANDLE;
-    }
-    if (tex.image != VK_NULL_HANDLE) {
-        ds->drv.DestroyImage(ds->device, tex.image, nullptr);
-        tex.image = VK_NULL_HANDLE;
-    }
-    if (tex.mem != VK_NULL_HANDLE) {
-        ds->drv.FreeMemory(ds->device, tex.mem, nullptr);
-        tex.mem = VK_NULL_HANDLE;
-    }
-    tex.width = 0;
-    tex.height = 0;
-    tex.format = HudPixelFormat{};
-    tex.lastUsedTimeline = 0;
-    tex.ready = false;
-}
+bool ensureHudTexture(DeviceState& ds, const HudDeviceState& hud, const HudSwapchainState& hsc,
+                      HudTexture& tex, uint32_t width, uint32_t height, const HudPixelFormat& fmt)
+    VKT_REQUIRES(hsc.mtx) {
+    if (!waitTimeline(ds, hsc.timelineSem.get(), tex.lastUsedTimeline)) return false;
 
-bool ensureHudTexture(DeviceState* ds, const HudDeviceState* hud, HudSwapchainState* hsc,
-                      HudTexture& tex, uint32_t width, uint32_t height, const HudPixelFormat& fmt) {
-    if (!waitTimeline(ds, hsc->timelineSem, tex.lastUsedTimeline)) return false;
+    if (tex.image && tex.width == width && tex.height == height && tex.format == fmt) return true;
 
-    if (tex.image != VK_NULL_HANDLE && tex.width == width && tex.height == height &&
-        tex.format == fmt)
-        return true;
+    tex = HudTexture{};
 
-    destroyHudTexture(ds, tex);
+    const vk::ImageCreateInfo ici{{},
+                                  vk::ImageType::e2D,
+                                  fmt.vkFormat,
+                                  vk::Extent3D{width, height, 1},
+                                  1,
+                                  1,
+                                  vk::SampleCountFlagBits::e1,
+                                  vk::ImageTiling::eOptimal,
+                                  vk::ImageUsageFlagBits::eSampled |
+                                      vk::ImageUsageFlagBits::eHostTransfer,
+                                  vk::SharingMode::eExclusive,
+                                  {},
+                                  vk::ImageLayout::eUndefined};
+    auto imgRes = ds.vkDevice().createImageUnique(ici, nullptr, ds.vkDisp);
+    if (imgRes.result != vk::Result::eSuccess) return false;
+    tex.image = std::move(imgRes.value);
 
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = fmt.vkFormat;
-    ici.extent = {width, height, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (ds->drv.CreateImage(ds->device, &ici, nullptr, &tex.image) != VK_SUCCESS) return false;
-
-    VkMemoryRequirements req{};
-    ds->drv.GetImageMemoryRequirements(ds->device, tex.image, &req);
-    const uint32_t memType = findDeviceLocalMemoryType(hud->memProps, req.memoryTypeBits);
-    if (memType == UINT32_MAX) {
-        destroyHudTexture(ds, tex);
+    const vk::MemoryRequirements req =
+        ds.vkDevice().getImageMemoryRequirements(*tex.image, ds.vkDisp);
+    const std::optional<uint32_t> memType =
+        findDeviceLocalMemoryType(hud.memProps, req.memoryTypeBits);
+    if (!memType) {
+        tex = HudTexture{};
         return false;
     }
 
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = memType;
-    if (ds->drv.AllocateMemory(ds->device, &mai, nullptr, &tex.mem) != VK_SUCCESS ||
-        ds->drv.BindImageMemory(ds->device, tex.image, tex.mem, 0) != VK_SUCCESS) {
-        destroyHudTexture(ds, tex);
+    auto memRes = ds.vkDevice().allocateMemoryUnique(vk::MemoryAllocateInfo{req.size, *memType},
+                                                     nullptr, ds.vkDisp);
+    if (memRes.result != vk::Result::eSuccess) {
+        tex = HudTexture{};
+        return false;
+    }
+    tex.mem = std::move(memRes.value);
+    if (ds.vkDevice().bindImageMemory(*tex.image, *tex.mem, 0, ds.vkDisp) != vk::Result::eSuccess) {
+        tex = HudTexture{};
         return false;
     }
 
     // Transition immediately on the host into SHADER_READ_ONLY_OPTIMAL for direct hostImageCopy.
-    VkHostImageLayoutTransitionInfo trans{};
-    trans.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO;
-    trans.image = tex.image;
-    trans.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    trans.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    trans.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (ds->drv.TransitionImageLayoutEXT(ds->device, 1, &trans) != VK_SUCCESS) {
-        destroyHudTexture(ds, tex);
+    const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    const vk::HostImageLayoutTransitionInfo trans{*tex.image, vk::ImageLayout::eUndefined,
+                                                  vk::ImageLayout::eShaderReadOnlyOptimal,
+                                                  colorRange};
+    if (ds.vkDevice().transitionImageLayoutEXT(trans, ds.vkDisp) != vk::Result::eSuccess) {
+        tex = HudTexture{};
         return false;
     }
 
-    VkImageViewCreateInfo ivci{};
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = tex.image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = fmt.vkFormat;
-    ivci.components = fmt.swizzle;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (ds->drv.CreateImageView(ds->device, &ivci, nullptr, &tex.view) != VK_SUCCESS) {
-        destroyHudTexture(ds, tex);
+    const vk::ImageViewCreateInfo ivci{{},           *tex.image,  vk::ImageViewType::e2D,
+                                       fmt.vkFormat, fmt.swizzle, colorRange};
+    auto ivRes = ds.vkDevice().createImageViewUnique(ivci, nullptr, ds.vkDisp);
+    if (ivRes.result != vk::Result::eSuccess) {
+        tex = HudTexture{};
         return false;
     }
+    tex.view = std::move(ivRes.value);
 
     tex.width = width;
     tex.height = height;
@@ -217,171 +176,124 @@ bool ensureHudTexture(DeviceState* ds, const HudDeviceState* hud, HudSwapchainSt
     return true;
 }
 
-void destroyCommandSlots(DeviceState* ds, HudSwapchainState* hsc) {
-    waitTimeline(ds, hsc->timelineSem, hsc->timelineCounter);
-    for (HudFrameSlot& sl : hsc->slots) {
-        if (sl.doneSem != VK_NULL_HANDLE) {
-            ds->drv.DestroySemaphore(ds->device, sl.doneSem, nullptr);
-            sl.doneSem = VK_NULL_HANDLE;
-        }
-        sl.cmdBuf = VK_NULL_HANDLE;
+void destroyCommandSlots(DeviceState& ds, HudSwapchainState& hsc) VKT_REQUIRES(hsc.mtx) {
+    waitTimeline(ds, hsc.timelineSem.get(), hsc.timelineCounter);
+    for (HudFrameSlot& sl : hsc.slots) {
+        sl.doneSem.reset();
+        sl.cmdBuf = nullptr;
         sl.submittedTimeline = 0;
     }
-    if (hsc->cmdPool != VK_NULL_HANDLE) {
-        ds->drv.DestroyCommandPool(ds->device, hsc->cmdPool, nullptr);
-        hsc->cmdPool = VK_NULL_HANDLE;
-    }
-    hsc->cmdQueueFamily = UINT32_MAX;
+    hsc.cmdPool.reset();
+    hsc.cmdQueueFamily.reset();
 }
 
-bool ensureCommandSlots(DeviceState* ds, HudSwapchainState* hsc, uint32_t queueFamily) {
-    if (hsc->cmdPool != VK_NULL_HANDLE && hsc->cmdQueueFamily == queueFamily) return true;
+bool ensureCommandSlots(DeviceState& ds, HudSwapchainState& hsc, uint32_t queueFamily)
+    VKT_REQUIRES(hsc.mtx) {
+    if (hsc.cmdPool && hsc.cmdQueueFamily == queueFamily) return true;
     destroyCommandSlots(ds, hsc);
 
-    VkCommandPoolCreateInfo cpci{};
-    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    cpci.queueFamilyIndex = queueFamily;
-    if (ds->drv.CreateCommandPool(ds->device, &cpci, nullptr, &hsc->cmdPool) != VK_SUCCESS)
-        return false;
+    auto cpRes = ds.vkDevice().createCommandPoolUnique(
+        vk::CommandPoolCreateInfo{vk::CommandPoolCreateFlagBits::eResetCommandBuffer, queueFamily},
+        nullptr, ds.vkDisp);
+    if (cpRes.result != vk::Result::eSuccess) return false;
+    hsc.cmdPool = std::move(cpRes.value);
 
-    VkCommandBuffer cbs[HudSwapchainState::kSlots]{};
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = hsc->cmdPool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = HudSwapchainState::kSlots;
-    if (ds->drv.AllocateCommandBuffers(ds->device, &cbai, cbs) != VK_SUCCESS) {
+    auto cbRes = ds.vkDevice().allocateCommandBuffers(
+        vk::CommandBufferAllocateInfo{*hsc.cmdPool, vk::CommandBufferLevel::ePrimary,
+                                      HudSwapchainState::kSlots},
+        ds.vkDisp);
+    if (cbRes.result != vk::Result::eSuccess || cbRes.value.size() < HudSwapchainState::kSlots) {
         destroyCommandSlots(ds, hsc);
         return false;
     }
 
-    VkSemaphoreCreateInfo sci{};
-    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-
     for (uint32_t i = 0; i < HudSwapchainState::kSlots; ++i) {
         // Stamp the loader dispatch table onto layer-owned command buffers so downstream layers
         // (such as validation layers) can resolve the parent VkDevice dispatch key.
-        if (ds->setDeviceLoaderData && ds->setDeviceLoaderData(ds->device, cbs[i]) != VK_SUCCESS) {
+        if (ds.setDeviceLoaderData &&
+            ds.setDeviceLoaderData(ds.device, static_cast<VkCommandBuffer>(cbRes.value[i])) !=
+                VK_SUCCESS) {
             destroyCommandSlots(ds, hsc);
             return false;
         }
-        hsc->slots[i].cmdBuf = cbs[i];
-        if (ds->drv.CreateSemaphore(ds->device, &sci, nullptr, &hsc->slots[i].doneSem) !=
-            VK_SUCCESS) {
+        hsc.slots[i].cmdBuf = cbRes.value[i];
+        auto semRes =
+            ds.vkDevice().createSemaphoreUnique(vk::SemaphoreCreateInfo{}, nullptr, ds.vkDisp);
+        if (semRes.result != vk::Result::eSuccess) {
             destroyCommandSlots(ds, hsc);
             return false;
         }
+        hsc.slots[i].doneSem = std::move(semRes.value);
     }
-    hsc->cmdQueueFamily = queueFamily;
+    hsc.cmdQueueFamily = queueFamily;
     return true;
 }
 
-void destroySwapchainHudResources(DeviceState* ds, HudSwapchainState* hsc) {
-    if (!hsc) return;
+void destroySwapchainHudResources(DeviceState& ds, HudSwapchainState& hsc) VKT_REQUIRES(hsc.mtx) {
     destroyCommandSlots(ds, hsc);
-    for (HudTexture& tex : hsc->textures)
-        destroyHudTexture(ds, tex);
-    if (hsc->timelineSem != VK_NULL_HANDLE) {
-        ds->drv.DestroySemaphore(ds->device, hsc->timelineSem, nullptr);
-        hsc->timelineSem = VK_NULL_HANDLE;
-    }
-    for (VkImageView iv : hsc->imageViews) {
-        if (iv != VK_NULL_HANDLE) ds->drv.DestroyImageView(ds->device, iv, nullptr);
-    }
-    hsc->imageViews.clear();
-    if (hsc->pipeline != VK_NULL_HANDLE) {
-        ds->drv.DestroyPipeline(ds->device, hsc->pipeline, nullptr);
-        hsc->pipeline = VK_NULL_HANDLE;
-    }
+    hsc.textures = {};
+    hsc.timelineSem.reset();
+    hsc.imageViews.clear();
+    hsc.pipeline.reset();
 }
 
-bool buildSwapchainHudResources(DeviceState* ds, HudDeviceState* hud, HudSwapchainState* hsc) {
-    if (!vkEnumerate(
-            [&](uint32_t* n, VkImage* p) {
-                return ds->drv.GetSwapchainImagesKHR(ds->device, hsc->handle, n, p);
-            },
-            &hsc->images))
-        return false;
+bool buildSwapchainHudResources(DeviceState& ds, HudSwapchainState& hsc, vk::ShaderModule vertMod,
+                                vk::ShaderModule fragMod, vk::PipelineLayout pipelineLayout)
+    VKT_REQUIRES(hsc.mtx) {
+    auto imgsRes = ds.vkDevice().getSwapchainImagesKHR(hsc.handle, ds.vkDisp);
+    if (imgsRes.result != vk::Result::eSuccess || imgsRes.value.empty()) return false;
+    hsc.images = std::move(imgsRes.value);
 
     // Single timeline semaphore tracks all in-flight command slots and ping-pong HUD textures.
-    VkSemaphoreTypeCreateInfo tlType{};
-    tlType.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
-    tlType.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-    tlType.initialValue = 0;
-    VkSemaphoreCreateInfo tlCi{};
-    tlCi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    tlCi.pNext = &tlType;
-    if (ds->drv.CreateSemaphore(ds->device, &tlCi, nullptr, &hsc->timelineSem) != VK_SUCCESS)
-        return false;
+    const vk::StructureChain<vk::SemaphoreCreateInfo, vk::SemaphoreTypeCreateInfo> tlChain{
+        vk::SemaphoreCreateInfo{},
+        vk::SemaphoreTypeCreateInfo{vk::SemaphoreType::eTimeline, 0},
+    };
+    auto tlRes = ds.vkDevice().createSemaphoreUnique(tlChain.get<vk::SemaphoreCreateInfo>(),
+                                                     nullptr, ds.vkDisp);
+    if (tlRes.result != vk::Result::eSuccess) return false;
+    hsc.timelineSem = std::move(tlRes.value);
 
     // Vulkan 1.3 dynamic rendering pipeline (zero VkRenderPass / VkFramebuffer objects).
-    VkPipelineRenderingCreateInfo rendCi{};
-    rendCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rendCi.colorAttachmentCount = 1;
-    rendCi.pColorAttachmentFormats = &hsc->swapchainFormat;
-
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = hud->vertMod;
-    stages[0].pName = "main";
-    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = hud->fragMod;
-    stages[1].pName = "main";
-
-    VkPipelineVertexInputStateCreateInfo vi{};
-    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-
-    VkPipelineInputAssemblyStateCreateInfo ia{};
-    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-
-    VkPipelineViewportStateCreateInfo vp{};
-    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    vp.viewportCount = 1;
-    vp.scissorCount = 1;
-
-    VkPipelineRasterizationStateCreateInfo rast{};
-    rast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rast.polygonMode = VK_POLYGON_MODE_FILL;
-    rast.cullMode = VK_CULL_MODE_NONE;
-    rast.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    const std::array<vk::PipelineShaderStageCreateInfo, 2> stages = {
+        vk::PipelineShaderStageCreateInfo{{}, vk::ShaderStageFlagBits::eVertex, vertMod, "main"},
+        vk::PipelineShaderStageCreateInfo{{}, vk::ShaderStageFlagBits::eFragment, fragMod, "main"},
+    };
+    const vk::PipelineVertexInputStateCreateInfo vi{};
+    const vk::PipelineInputAssemblyStateCreateInfo ia{
+        {}, vk::PrimitiveTopology::eTriangleStrip, vk::False};
+    const vk::PipelineViewportStateCreateInfo vp{{}, 1, nullptr, 1, nullptr};
+    vk::PipelineRasterizationStateCreateInfo rast{};
+    rast.polygonMode = vk::PolygonMode::eFill;
+    rast.cullMode = vk::CullModeFlagBits::eNone;
+    rast.frontFace = vk::FrontFace::eClockwise;
     rast.lineWidth = 1.0f;
-
-    VkPipelineMultisampleStateCreateInfo ms{};
-    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    const vk::PipelineMultisampleStateCreateInfo ms{{}, vk::SampleCountFlagBits::e1};
 
     // Premultiplied alpha blend preserving destination swapchain alpha for compositor transparency.
-    VkPipelineColorBlendAttachmentState blendAtt{};
-    blendAtt.blendEnable = VK_TRUE;
-    blendAtt.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-    blendAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    blendAtt.colorBlendOp = VK_BLEND_OP_ADD;
-    blendAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-    blendAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    blendAtt.alphaBlendOp = VK_BLEND_OP_ADD;
-    blendAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    const vk::PipelineColorBlendAttachmentState blendAtt{
+        vk::True,
+        vk::BlendFactor::eOne,
+        vk::BlendFactor::eOneMinusSrcAlpha,
+        vk::BlendOp::eAdd,
+        vk::BlendFactor::eZero,
+        vk::BlendFactor::eOne,
+        vk::BlendOp::eAdd,
+        vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+            vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+    const vk::PipelineColorBlendStateCreateInfo blend{
+        {}, vk::False, vk::LogicOp::eCopy, 1, &blendAtt};
 
-    VkPipelineColorBlendStateCreateInfo blend{};
-    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = 1;
-    blend.pAttachments = &blendAtt;
+    constexpr std::array<vk::DynamicState, 2> dynStates = {vk::DynamicState::eViewport,
+                                                           vk::DynamicState::eScissor};
+    const vk::PipelineDynamicStateCreateInfo dyn{{}, dynStates};
 
-    const VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dyn{};
-    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dyn.dynamicStateCount = 2;
-    dyn.pDynamicStates = dynStates;
-
-    VkGraphicsPipelineCreateInfo gpci{};
-    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    gpci.pNext = &rendCi;
-    gpci.stageCount = 2;
-    gpci.pStages = stages;
+    vk::StructureChain<vk::GraphicsPipelineCreateInfo, vk::PipelineRenderingCreateInfo> gpChain{
+        vk::GraphicsPipelineCreateInfo{},
+        vk::PipelineRenderingCreateInfo{0, 1, &hsc.swapchainFormat},
+    };
+    auto& gpci = gpChain.get<vk::GraphicsPipelineCreateInfo>();
+    gpci.setStages(stages);
     gpci.pVertexInputState = &vi;
     gpci.pInputAssemblyState = &ia;
     gpci.pViewportState = &vp;
@@ -389,90 +301,81 @@ bool buildSwapchainHudResources(DeviceState* ds, HudDeviceState* hud, HudSwapcha
     gpci.pMultisampleState = &ms;
     gpci.pColorBlendState = &blend;
     gpci.pDynamicState = &dyn;
-    gpci.layout = hud->pipelineLayout;
-    gpci.renderPass = VK_NULL_HANDLE;
-    gpci.subpass = 0;
-    if (ds->drv.CreateGraphicsPipelines(ds->device, VK_NULL_HANDLE, 1, &gpci, nullptr,
-                                        &hsc->pipeline) != VK_SUCCESS)
-        return false;
+    gpci.layout = pipelineLayout;
 
-    hsc->imageViews.reserve(hsc->images.size());
-    for (VkImage img : hsc->images) {
-        VkImageViewCreateInfo ivci{};
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = img;
-        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = hsc->swapchainFormat;
-        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImageView iv = VK_NULL_HANDLE;
-        if (ds->drv.CreateImageView(ds->device, &ivci, nullptr, &iv) != VK_SUCCESS) return false;
-        hsc->imageViews.push_back(iv);
+    auto plRes = ds.vkDevice().createGraphicsPipelineUnique(nullptr, gpci, nullptr, ds.vkDisp);
+    if (plRes.result != vk::Result::eSuccess) return false;
+    hsc.pipeline = std::move(plRes.value);
+
+    const vk::ImageSubresourceRange colorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    hsc.imageViews.reserve(hsc.images.size());
+    for (vk::Image img : hsc.images) {
+        const vk::ImageViewCreateInfo ivci{
+            {}, img, vk::ImageViewType::e2D, hsc.swapchainFormat, {}, colorRange};
+        auto ivRes = ds.vkDevice().createImageViewUnique(ivci, nullptr, ds.vkDisp);
+        if (ivRes.result != vk::Result::eSuccess) return false;
+        hsc.imageViews.push_back(std::move(ivRes.value));
     }
     return true;
 }
 
-void pushPresentMetrics(DeviceState* ds, HudDeviceState* hud) {
-    const uint64_t nowNs = monoNowNs();
+void pushPresentMetrics(DeviceState& ds, HudDeviceState& hud) {
+    const MonoTime now = MonoClock::now();
     bool shouldPublish = false;
     HudMetricsSnapshot snap{};
 
     {
-        std::lock_guard<std::mutex> lk(hud->metricsMtx);
-        if (hud->lastPresentNs > 0 && nowNs > hud->lastPresentNs) {
-            const uint64_t dtNs = nowNs - hud->lastPresentNs;
-            if (dtNs < 500 * kMs) {
-                const float dtMs = static_cast<float>(double(dtNs) * 1e-6);
-                hud->frametimeRing.push(dtMs);
-            }
+        auto m = hud.metrics.lock();
+        if (m->lastPresent != MonoTime{} && now > m->lastPresent) {
+            const Nanos dt = now - m->lastPresent;
+            if (dt < kHudMaxValidFrametime) m->frametimeRing.push(dt);
         }
-        hud->lastPresentNs = nowNs;
+        m->lastPresent = now;
 
-        const uint64_t minPushNs =
-            std::min<uint64_t>(50 * kMs, uint64_t(ds->cfg.hudRefreshMs) * kMs / 2);
-        if (hud->lastMetricsPushNs == 0 || (nowNs - hud->lastMetricsPushNs) >= minPushNs) {
-            hud->lastMetricsPushNs = nowNs;
+        const Nanos minPush = std::min<Nanos>(kHudMinMetricsPush, ds.cfg.hud.refresh / 2);
+        if (m->lastMetricsPush == MonoTime{} || (now - m->lastMetricsPush) >= minPush) {
+            m->lastMetricsPush = now;
             shouldPublish = true;
-            const uint32_t n = hud->frametimeRing.count();
-            double sumMs = 0.0;
+            const uint32_t n = m->frametimeRing.count();
+            Nanos sum{0};
             uint32_t avgCount = 0;
-            float sorted[HudDeviceState::kFrametimeWindow]{};
-            double maxMs = 0.0;
-            double jitterSumMs = 0.0;
-            float prevMs = 0.0f;
+            std::array<Nanos, HudDeviceState::kFrametimeWindow> sorted{};
+            Nanos maxDt{0};
+            Nanos jitterSum{0};
+            Nanos prevDt{0};
             for (uint32_t i = 0; i < n; ++i) {
-                const float v = hud->frametimeRing.fromNewest(n - 1 - i);
+                const Nanos v = m->frametimeRing.fromNewest(n - 1 - i);
                 sorted[i] = v;
-                if (double(v) > maxMs) maxMs = double(v);
-                if (i > 0) jitterSumMs += std::abs(double(v) - double(prevMs));
-                prevMs = v;
-                if (i + 16 >= n) {
-                    sumMs += double(v);
+                if (v > maxDt) maxDt = v;
+                if (i > 0) jitterSum += std::chrono::abs(v - prevDt);
+                prevDt = v;
+                if (i + kHudFrametimeAvgWindow >= n) {
+                    sum += v;
                     avgCount++;
                 }
             }
-            if (avgCount > 0 && sumMs > 0.0) {
-                snap.frametimeMs = sumMs / double(avgCount);
-                snap.fps = 1000.0 / snap.frametimeMs;
+            if (avgCount > 0 && sum > Nanos::zero()) {
+                snap.frametime = sum / avgCount;
+                snap.fps = periodToHz(snap.frametime);
             }
             if (n > 0) {
-                std::sort(sorted, sorted + n);
-                const uint32_t p99Idx = std::min<uint32_t>((n * 99) / 100, n - 1);
-                snap.frametimeP99Ms = double(sorted[p99Idx]);
-                snap.frametimeMaxMs = maxMs;
-                if (n > 1) snap.frametimeJitterUs = (jitterSumMs / double(n - 1)) * 1000.0;
+                std::ranges::sort(std::span(sorted).first(n));
+                const uint32_t p99Idx = std::min<uint32_t>((n * kP99Percentile) / 100, n - 1);
+                snap.frametimeP99 = sorted[p99Idx];
+                snap.frametimeMax = maxDt;
+                if (n > 1) snap.frametimeJitter = jitterSum / (n - 1);
             }
         }
     }
 
     if (!shouldPublish) return;
 
-    PacerStatsSnapshot ps{};
-    if (dGetPacerStats(ds, &ps)) {
+    if (const auto ps = dGetPacerStats(ds)) {
         snap.hasPacer = true;
-        snap.pacer = ps;
+        snap.pacer = *ps;
     }
 
-    const Stats& st = ds->stats;
+    const Stats& st = ds.stats;
     uint64_t memAllocs = 0;
     uint64_t sparseOpsIn = 0;
     uint64_t sparseOpsDropped = 0;
@@ -486,14 +389,14 @@ void pushPresentMetrics(DeviceState* ds, HudDeviceState* hud) {
     const uint64_t hostHits = loadRelaxed(st.memHostPoolHits);
     snap.mem.total = subSat(memAllocs, hostAllocs);
     snap.mem.hits = subSat(loadRelaxed(st.memPoolHits), hostHits);
-    snap.mem.cached = loadRelaxed(ds->quarantineBytes) >> 20;
-    snap.mem.peak = loadRelaxed(st.memPoolPeakBytes) >> 20;
+    snap.mem.cached = loadRelaxed(ds.mem.quarantineBytes) >> 20u;
+    snap.mem.peak = loadRelaxed(st.memPoolPeakBytes) >> 20u;
     snap.mem.inMegabytes = true;
 
     snap.sparse.total = sparseOpsIn;
     snap.sparse.hits = sparseOpsDropped;
-    snap.sparse.cached = loadRelaxed(ds->retainedBytesAtomic) >> 20;
-    snap.sparse.peak = loadRelaxed(st.sparseRetainedPeakBytes) >> 20;
+    snap.sparse.cached = loadRelaxed(ds.sparse.retainedBytesAtomic) >> 20u;
+    snap.sparse.peak = loadRelaxed(st.sparseRetainedPeakBytes) >> 20u;
     snap.sparse.inMegabytes = true;
 
     snap.resource.total = loadRelaxed(st.resCreates);
@@ -502,60 +405,56 @@ void pushPresentMetrics(DeviceState* ds, HudDeviceState* hud) {
     snap.resource.peak = loadRelaxed(st.resCachedPeak);
     snap.resource.inMegabytes = false;
 
-    snap.hasCacheStats =
-        ds->cfg.enabled && (snap.mem.total > 0 || snap.sparse.total > 0 || snap.resource.total > 0);
+    snap.hasCacheStats = ds.cfg.sparse.enabled &&
+                         (snap.mem.total > 0 || snap.sparse.total > 0 || snap.resource.total > 0);
 
     snap.host.total = hostAllocs;
     snap.host.hits = hostHits;
-    snap.host.cached = loadRelaxed(ds->hostPoolBytes) >> 20;
-    snap.host.peak = loadRelaxed(st.memHostPeakBytes) >> 20;
+    snap.host.cached = loadRelaxed(ds.mem.hostPoolBytes) >> 20u;
+    snap.host.peak = loadRelaxed(st.memHostPeakBytes) >> 20u;
     snap.host.inMegabytes = true;
-    snap.hasHostStats = ds->cfg.hostPool && (snap.host.hits > 0 || snap.host.cached > 0);
+    snap.hasHostStats = ds.cfg.hostPool.enabled && (snap.host.hits > 0 || snap.host.cached > 0);
 
     snap.hostMaps = loadRelaxed(st.memMaps);
     snap.hostMapHits = loadRelaxed(st.memMapHits);
     snap.hostUnmapSkipped = loadRelaxed(st.memUnmapSkipped);
-    snap.hasMapStats = ds->cfg.hostPool && (snap.hostMaps > 0 || snap.hostUnmapSkipped > 0);
+    snap.hasMapStats = ds.cfg.hostPool.enabled && (snap.hostMaps > 0 || snap.hostUnmapSkipped > 0);
 
     snap.fence.total = loadRelaxed(st.fenceCreates);
     snap.fence.hits = loadRelaxed(st.fencePoolHits);
-    snap.fence.cached = loadRelaxed(ds->sync.fencePoolCount);
+    snap.fence.cached = loadRelaxed(ds.sync.fencePoolCount);
     snap.fence.peak = loadRelaxed(st.fencePoolPeak);
     snap.fence.inMegabytes = false;
-    snap.hasFenceStats = ds->cfg.fencePool && (snap.fence.hits > 0 || snap.fence.cached > 0);
+    snap.hasFenceStats = ds.cfg.fencePool.enabled && (snap.fence.hits > 0 || snap.fence.cached > 0);
 
-    hud->renderThread.updateMetrics(snap);
+    hud.renderThread.updateMetrics(snap);
 }
 
-void cmdTransitionSwapchainImage(DeviceState* ds, VkCommandBuffer cmdBuf, VkImage image,
-                                 VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
-                                 VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess,
-                                 VkImageLayout oldLayout, VkImageLayout newLayout) {
-    VkImageMemoryBarrier2 barrier{};
-    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    barrier.srcStageMask = srcStage;
-    barrier.srcAccessMask = srcAccess;
-    barrier.dstStageMask = dstStage;
-    barrier.dstAccessMask = dstAccess;
-    barrier.oldLayout = oldLayout;
-    barrier.newLayout = newLayout;
-    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = image;
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    VkDependencyInfo dep{};
-    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep.imageMemoryBarrierCount = 1;
-    dep.pImageMemoryBarriers = &barrier;
-    ds->drv.CmdPipelineBarrier2(cmdBuf, &dep);
+void cmdTransitionSwapchainImage(DeviceState& ds, vk::CommandBuffer cmdBuf, vk::Image image,
+                                 vk::PipelineStageFlags2 srcStage, vk::AccessFlags2 srcAccess,
+                                 vk::PipelineStageFlags2 dstStage, vk::AccessFlags2 dstAccess,
+                                 vk::ImageLayout oldLayout, vk::ImageLayout newLayout) {
+    const vk::ImageMemoryBarrier2 barrier{
+        srcStage,
+        srcAccess,
+        dstStage,
+        dstAccess,
+        oldLayout,
+        newLayout,
+        vk::QueueFamilyIgnored,
+        vk::QueueFamilyIgnored,
+        image,
+        vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+    const vk::DependencyInfo dep{{}, {}, {}, barrier};
+    cmdBuf.pipelineBarrier2(dep, ds.vkDisp);
 }
 
-bool hostImageCopyOptimalDeviceAccess(LayerInstance* li, VkPhysicalDevice phys, VkFormat fmt) {
-    if (!li || !li->GetPhysicalDeviceImageFormatProperties2) return false;
+bool hostImageCopyOptimalDeviceAccess(const LayerInstance& li, VkPhysicalDevice phys,
+                                      vk::Format fmt) {
+    if (!li.drv.GetPhysicalDeviceImageFormatProperties2) return false;
     VkPhysicalDeviceImageFormatInfo2 info{};
     info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
-    info.format = fmt;
+    info.format = static_cast<VkFormat>(fmt);
     info.type = VK_IMAGE_TYPE_2D;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
@@ -565,170 +464,187 @@ bool hostImageCopyOptimalDeviceAccess(LayerInstance* li, VkPhysicalDevice phys, 
     VkImageFormatProperties2 props{};
     props.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
     props.pNext = &perf;
-    return li->GetPhysicalDeviceImageFormatProperties2(phys, &info, &props) == VK_SUCCESS &&
+    return li.drv.GetPhysicalDeviceImageFormatProperties2(phys, &info, &props) == VK_SUCCESS &&
            perf.optimalDeviceAccess == VK_TRUE;
 }
 
 } // namespace
 
-void hudDeviceInit(DeviceState* ds, LayerInstance* li) {
-    if (!ds || !ds->cfg.hudEnabled) return;
-    if (!hasRequiredHudDriverFns(ds->drv) || !li || !li->GetPhysicalDeviceFormatProperties2 ||
-        !li->GetPhysicalDeviceImageFormatProperties2 || !li->GetPhysicalDeviceMemoryProperties) {
-        logMsg(ds->cfg,
+void hudDeviceInit(DeviceState& ds, LayerInstance& li) {
+    if (!ds.cfg.hud.enabled) return;
+    if (!hasRequiredHudDriverFns(ds.drv) || !li.drv.GetPhysicalDeviceFormatProperties2 ||
+        !li.drv.GetPhysicalDeviceImageFormatProperties2 ||
+        !li.drv.GetPhysicalDeviceMemoryProperties) {
+        logMsg(ds.cfg,
                "hud skipped: missing Vulkan 1.3 / hostImageCopy / pushDescriptor entry points");
         return;
     }
 
     auto hud = std::make_unique<HudDeviceState>();
-    li->GetPhysicalDeviceMemoryProperties(ds->phys, &hud->memProps);
-    hud->input = &li->hudInput;
+    li.drv.GetPhysicalDeviceMemoryProperties(ds.phys, &hud->memProps);
+    hud->input = &li.hudInput;
     hud->supported.store(true, std::memory_order_release);
-    ds->hud = std::move(hud);
+    ds.hud = std::move(hud);
 }
 
-void hudDeviceDestroy(DeviceState* ds) {
-    if (!ds || !ds->hud) return;
-    HudDeviceState* hud = ds->hud.get();
+void hudDeviceDestroy(DeviceState& ds) {
+    if (!ds.hud) return;
+    HudDeviceState& hud = *ds.hud;
 
-    hud->renderThread.stop();
-    if (ds->drv.DeviceWaitIdle) ds->drv.DeviceWaitIdle(ds->device);
+    hud.renderThread.stop();
+    if (ds.drv.DeviceWaitIdle) ds.drv.DeviceWaitIdle(ds.device);
 
     std::vector<std::shared_ptr<HudSwapchainState>> remaining;
     {
-        std::lock_guard<std::mutex> lk(hud->mtx);
-        remaining.reserve(hud->swapchains.size());
-        for (auto& kv : hud->swapchains)
-            remaining.push_back(std::move(kv.second));
-        hud->swapchains.clear();
+        auto scMap = hud.swapchains.lock();
+        remaining.reserve(scMap->size());
+        std::ranges::transform(*scMap, std::back_inserter(remaining),
+                               [](auto& kv) { return std::move(kv.second); });
+        scMap->clear();
     }
     for (const auto& hsc : remaining) {
         if (!hsc) continue;
-        std::lock_guard<std::mutex> scLk(hsc->mtx);
+        TaggedLock scLk(hsc->mtx);
         hsc->destroyed = true;
-        destroySwapchainHudResources(ds, hsc.get());
+        destroySwapchainHudResources(ds, *hsc);
     }
 
-    destroyDevicePipelines(ds, hud);
-    ds->hud.reset();
+    {
+        TaggedLock plLk(hud.pipelineMtx);
+        destroyDevicePipelines(hud);
+    }
+    ds.hud.reset();
 }
 
-void hudPatchSwapchainUsage(DeviceState* ds, LayerInstance* li, VkSwapchainCreateInfoKHR& ci) {
-    if (!ds || !ds->hud || !ds->hud->supported.load(std::memory_order_acquire)) return;
+void hudPatchSwapchainUsage(DeviceState& ds, LayerInstance* li, VkSwapchainCreateInfoKHR& ci) {
+    if (!ds.hud || !ds.hud->supported.load(std::memory_order_acquire)) return;
     if ((ci.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0) return;
-    if (!li || !li->GetPhysicalDeviceSurfaceCapabilitiesKHR || ci.surface == VK_NULL_HANDLE) return;
+    if (!li || !li->drv.GetPhysicalDeviceSurfaceCapabilitiesKHR || ci.surface == VK_NULL_HANDLE)
+        return;
 
     VkSurfaceCapabilitiesKHR caps{};
-    if (li->GetPhysicalDeviceSurfaceCapabilitiesKHR(ds->phys, ci.surface, &caps) == VK_SUCCESS &&
+    if (li->drv.GetPhysicalDeviceSurfaceCapabilitiesKHR(ds.phys, ci.surface, &caps) == VK_SUCCESS &&
         (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0) {
         ci.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
 }
 
-void hudSwapchainCreate(DeviceState* ds, LayerInstance* li, const VkSwapchainCreateInfoKHR* ci,
+void hudSwapchainCreate(DeviceState& ds, LayerInstance* li, const VkSwapchainCreateInfoKHR* ci,
                         VkSwapchainKHR swapchain) {
-    if (!ds || !ds->hud || !ds->hud->supported.load(std::memory_order_acquire) || !ci ||
+    if (!ds.hud || !ds.hud->supported.load(std::memory_order_acquire) || !ci ||
         swapchain == VK_NULL_HANDLE)
         return;
     if ((ci->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) return;
     if (ci->imageExtent.width == 0 || ci->imageExtent.height == 0) return;
-    if (!li || !li->GetPhysicalDeviceFormatProperties2) return;
+    if (!li || !li->drv.GetPhysicalDeviceFormatProperties2) return;
 
-    const HudPixelFormat hudFmt = selectOptimalHudFormat(
-        li->GetPhysicalDeviceFormatProperties2, ds->phys, ci->imageFormat, ci->imageColorSpace);
-    if (!hudFmt.valid || !hostImageCopyOptimalDeviceAccess(li, ds->phys, hudFmt.vkFormat)) {
-        logMsg(ds->cfg,
-               "hud: disabled on swapchain (no optimal host-transfer format for fmt=%d, cs=%d)",
-               int(ci->imageFormat), int(ci->imageColorSpace));
+    const auto scFormat = static_cast<vk::Format>(ci->imageFormat);
+    const auto scColorSpace = static_cast<vk::ColorSpaceKHR>(ci->imageColorSpace);
+    const HudPixelFormat hudFmt = selectOptimalHudFormat(li->drv.GetPhysicalDeviceFormatProperties2,
+                                                         ds.phys, scFormat, scColorSpace);
+    if (!hudFmt.valid || !hostImageCopyOptimalDeviceAccess(*li, ds.phys, hudFmt.vkFormat)) {
+        logMsg(ds.cfg,
+               "hud: disabled on swapchain (no optimal host-transfer format for fmt={}, cs={})",
+               std::to_underlying(ci->imageFormat), std::to_underlying(ci->imageColorSpace));
         return;
     }
 
-    HudDeviceState* hud = ds->hud.get();
+    HudDeviceState& hud = *ds.hud;
     bool pipelineOk = false;
+    vk::ShaderModule vertMod;
+    vk::ShaderModule fragMod;
+    vk::PipelineLayout pipelineLayout;
     {
-        std::lock_guard<std::mutex> lk(hud->mtx);
+        TaggedLock lk(hud.pipelineMtx);
         pipelineOk = ensureDevicePipelinesLocked(ds, hud);
-        if (!pipelineOk) hud->supported.store(false, std::memory_order_release);
+        if (pipelineOk) {
+            vertMod = *hud.vertMod;
+            fragMod = *hud.fragMod;
+            pipelineLayout = *hud.pipelineLayout;
+        } else {
+            hud.supported.store(false, std::memory_order_release);
+        }
     }
     if (!pipelineOk) {
-        hud->renderThread.stop();
+        hud.renderThread.stop();
         return;
     }
 
     auto hsc = std::make_shared<HudSwapchainState>();
-    hsc->handle = swapchain;
-    hsc->extent = ci->imageExtent;
-    hsc->swapchainFormat = ci->imageFormat;
-    hsc->swapchainColorSpace = ci->imageColorSpace;
+    hsc->handle = vk::SwapchainKHR{swapchain};
+    hsc->extent = vk::Extent2D{ci->imageExtent};
+    hsc->swapchainFormat = scFormat;
+    hsc->swapchainColorSpace = scColorSpace;
     hsc->hudFormat = hudFmt;
-    if (!buildSwapchainHudResources(ds, hud, hsc.get())) {
-        destroySwapchainHudResources(ds, hsc.get());
-        return;
+    hsc->pipelineLayout = pipelineLayout;
+    {
+        TaggedLock hscLk(hsc->mtx);
+        if (!buildSwapchainHudResources(ds, *hsc, vertMod, fragMod, pipelineLayout)) {
+            destroySwapchainHudResources(ds, *hsc);
+            return;
+        }
     }
 
-    {
-        std::lock_guard<std::mutex> lk(hud->mtx);
-        hud->swapchains[keyOf(swapchain)] = std::move(hsc);
-    }
+    (*hud.swapchains.lock())[keyOf(swapchain)] = std::move(hsc);
 
     HudRenderTarget target{};
     target.displayWidth = ci->imageExtent.width;
     target.displayHeight = ci->imageExtent.height;
     target.format = hudFmt;
-    target.opacity = ds->cfg.hudOpacity;
-    hud->renderThread.setTarget(target);
+    target.opacity = ds.cfg.hud.opacity;
+    hud.renderThread.setTarget(target);
 
-    logMsg(ds->cfg, "hud: ready on swapchain %p (%ux%u, hudFmt=%s, opacity=%.2f, key=%u to toggle)",
-           reinterpret_cast<void*>(keyOf(swapchain)), ci->imageExtent.width, ci->imageExtent.height,
-           hudFormatName(hudFmt.vkFormat), double(ds->cfg.hudOpacity), ds->cfg.hudToggleKey);
+    logMsg(ds.cfg,
+           "hud: ready on swapchain {:#x} ({}x{}, hudFmt={}, opacity={:.2f}, key={} to toggle)",
+           keyOf(swapchain), ci->imageExtent.width, ci->imageExtent.height,
+           hudFormatName(hudFmt.vkFormat), ds.cfg.hud.opacity, ds.cfg.hud.toggleKey);
 }
 
-void hudSwapchainDestroy(DeviceState* ds, VkSwapchainKHR swapchain) {
-    if (!ds || !ds->hud || swapchain == VK_NULL_HANDLE) return;
-    HudDeviceState* hud = ds->hud.get();
+void hudSwapchainDestroy(DeviceState& ds, VkSwapchainKHR swapchain) {
+    if (!ds.hud || swapchain == VK_NULL_HANDLE) return;
     std::shared_ptr<HudSwapchainState> hsc;
     {
-        std::lock_guard<std::mutex> lk(hud->mtx);
-        auto it = hud->swapchains.find(keyOf(swapchain));
-        if (it == hud->swapchains.end()) return;
+        auto scMap = ds.hud->swapchains.lock();
+        auto it = scMap->find(keyOf(swapchain));
+        if (it == scMap->end()) return;
         hsc = std::move(it->second);
-        hud->swapchains.erase(it);
+        scMap->erase(it);
     }
     if (hsc) {
-        std::lock_guard<std::mutex> scLk(hsc->mtx);
+        TaggedLock scLk(hsc->mtx);
         hsc->destroyed = true;
-        destroySwapchainHudResources(ds, hsc.get());
+        destroySwapchainHudResources(ds, *hsc);
     }
 }
 
-VkSemaphore hudCompositePresent(DeviceState* ds, VkQueue queue, uint32_t queueFamily,
+VkSemaphore hudCompositePresent(DeviceState& ds, VkQueue queue, uint32_t queueFamily,
                                 const VkPresentInfoKHR* pPresentInfo) {
-    if (!ds || !ds->hud || !ds->hud->supported.load(std::memory_order_acquire) || !pPresentInfo ||
+    if (!ds.hud || !ds.hud->supported.load(std::memory_order_acquire) || !pPresentInfo ||
         pPresentInfo->swapchainCount == 0)
         return VK_NULL_HANDLE;
-    if (queueFamily >= ds->queueFamilyFlags.size() ||
-        (ds->queueFamilyFlags[queueFamily] & VK_QUEUE_GRAPHICS_BIT) == 0)
+    if (queueFamily >= ds.queueFamilyFlags.size() ||
+        (ds.queueFamilyFlags[queueFamily] & VK_QUEUE_GRAPHICS_BIT) == 0)
         return VK_NULL_HANDLE;
 
-    HudDeviceState* hud = ds->hud.get();
-    if (hud->input) hud->input->poll();
-    const bool visible = hud->input && hud->input->isVisible();
+    HudDeviceState& hud = *ds.hud;
+    if (hud.input) hud.input->poll();
+    const bool visible = hud.input && hud.input->isVisible();
     if (!visible) {
-        if (hud->lastVisible.exchange(false, std::memory_order_acq_rel)) {
-            hud->renderThread.setActive(false);
-            std::lock_guard<std::mutex> mlk(hud->metricsMtx);
-            hud->lastPresentNs = 0;
-            hud->lastMetricsPushNs = 0;
+        if (hud.lastVisible.exchange(false, std::memory_order_acq_rel)) {
+            hud.renderThread.setActive(false);
+            auto m = hud.metrics.lock();
+            m->lastPresent = MonoTime{};
+            m->lastMetricsPush = MonoTime{};
         }
         return VK_NULL_HANDLE;
     }
-    if (!hud->lastVisible.exchange(true, std::memory_order_acq_rel)) {
-        if (!hud->renderThread.running())
-            hud->renderThread.start(ds->cfg.hudRefreshMs);
+    if (!hud.lastVisible.exchange(true, std::memory_order_acq_rel)) {
+        if (!hud.renderThread.running())
+            hud.renderThread.start(ds.cfg.hud.refresh);
         else
-            hud->renderThread.setActive(true);
+            hud.renderThread.setActive(true);
     }
-    if (!hud->renderThread.running()) return VK_NULL_HANDLE;
+    if (!hud.renderThread.running()) return VK_NULL_HANDLE;
     pushPresentMetrics(ds, hud);
 
     if (pPresentInfo->swapchainCount != 1) return VK_NULL_HANDLE;
@@ -737,195 +653,160 @@ VkSemaphore hudCompositePresent(DeviceState* ds, VkQueue queue, uint32_t queueFa
 
     std::shared_ptr<HudSwapchainState> hsc;
     {
-        std::lock_guard<std::mutex> lk(hud->mtx);
-        auto it = hud->swapchains.find(keyOf(swapchain));
-        if (it == hud->swapchains.end()) return VK_NULL_HANDLE;
+        auto scMap = hud.swapchains.lock();
+        auto it = scMap->find(keyOf(swapchain));
+        if (it == scMap->end()) return VK_NULL_HANDLE;
         hsc = it->second;
     }
 
-    std::lock_guard<std::mutex> scLk(hsc->mtx);
-    if (hsc->destroyed || imageIndex >= hsc->imageViews.size()) return VK_NULL_HANDLE;
-    auto disableSwapchainHud = [&]() {
-        hsc->destroyed = true;
-        destroySwapchainHudResources(ds, hsc.get());
+    HudSwapchainState& sc = *hsc;
+    TaggedLock scLk(sc.mtx);
+    if (sc.destroyed || imageIndex >= sc.imageViews.size()) return VK_NULL_HANDLE;
+    auto disableSwapchainHud = [&]() VKT_REQUIRES(sc.mtx) {
+        sc.destroyed = true;
+        destroySwapchainHudResources(ds, sc);
         return VK_NULL_HANDLE;
     };
-    if (!ensureCommandSlots(ds, hsc.get(), queueFamily)) return disableSwapchainHud();
+    if (!ensureCommandSlots(ds, sc, queueFamily)) return disableSwapchainHud();
 
     // Upload any newly rendered HUD frame directly into the idle ping-pong texture via
     // hostImageCopy (zero staging buffer, zero GPU copy pass, zero upload barriers).
-    {
-        HudFrameLease newFrame = hud->renderThread.tryAcquireLatest(hsc->lastUploadedSeq);
+    if (const auto lease = hud.renderThread.tryAcquireLatest(sc.lastUploadedSeq)) {
+        const HudRenderedFrame& newFrame = **lease;
         const bool uploadNew =
-            newFrame && newFrame->width > 0 && newFrame->height > 0 && !newFrame->pixels.empty() &&
-            newFrame->displayWidth == hsc->extent.width &&
-            newFrame->displayHeight == hsc->extent.height && newFrame->format == hsc->hudFormat;
+            newFrame.width > 0 && newFrame.height > 0 && !newFrame.pixels.empty() &&
+            newFrame.displayWidth == sc.extent.width &&
+            newFrame.displayHeight == sc.extent.height && newFrame.format == sc.hudFormat;
         if (uploadNew) {
-            const uint32_t nextIdx = hsc->textures[hsc->activeTex].ready
-                                         ? ((hsc->activeTex + 1) % HudSwapchainState::kTextures)
-                                         : hsc->activeTex;
-            HudTexture& dstTex = hsc->textures[nextIdx];
-            if (!ensureHudTexture(ds, hud, hsc.get(), dstTex, newFrame->width, newFrame->height,
-                                  newFrame->format))
+            const uint32_t nextIdx = sc.textures[sc.activeTex].ready
+                                         ? ((sc.activeTex + 1) % HudSwapchainState::kTextures)
+                                         : sc.activeTex;
+            HudTexture& dstTex = sc.textures[nextIdx];
+            if (!ensureHudTexture(ds, hud, sc, dstTex, newFrame.width, newFrame.height,
+                                  newFrame.format))
                 return disableSwapchainHud();
 
-            VkMemoryToImageCopy region{};
-            region.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY;
-            region.pHostPointer = newFrame->pixels.data();
-            region.memoryRowLength = 0;
-            region.memoryImageHeight = 0;
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageOffset = {0, 0, 0};
-            region.imageExtent = {dstTex.width, dstTex.height, 1};
-
-            VkCopyMemoryToImageInfo copyInfo{};
-            copyInfo.sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO;
-            copyInfo.flags = 0;
-            copyInfo.dstImage = dstTex.image;
-            copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            copyInfo.regionCount = 1;
-            copyInfo.pRegions = &region;
-            if (ds->drv.CopyMemoryToImageEXT(ds->device, &copyInfo) != VK_SUCCESS)
+            const vk::MemoryToImageCopy region{
+                newFrame.pixels.data(),
+                0,
+                0,
+                vk::ImageSubresourceLayers{vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                vk::Offset3D{0, 0, 0},
+                vk::Extent3D{dstTex.width, dstTex.height, 1}};
+            const vk::CopyMemoryToImageInfo copyInfo{
+                {}, *dstTex.image, vk::ImageLayout::eShaderReadOnlyOptimal, 1, &region};
+            if (ds.vkDevice().copyMemoryToImageEXT(copyInfo, ds.vkDisp) != vk::Result::eSuccess)
                 return disableSwapchainHud();
 
             dstTex.ready = true;
-            hsc->activeTex = nextIdx;
-            hsc->hudOffsetX = newFrame->offsetX;
-            hsc->hudOffsetY = newFrame->offsetY;
-            hsc->lastUploadedSeq = newFrame->seq;
+            sc.activeTex = nextIdx;
+            sc.hudOffsetX = newFrame.offsetX;
+            sc.hudOffsetY = newFrame.offsetY;
+            sc.lastUploadedSeq = newFrame.seq;
         }
     }
 
-    HudTexture& curTex = hsc->textures[hsc->activeTex];
+    HudTexture& curTex = sc.textures[sc.activeTex];
     if (!curTex.ready) return VK_NULL_HANDLE;
 
-    HudFrameSlot& slot = hsc->slots[hsc->slotIndex];
-    if (!waitTimeline(ds, hsc->timelineSem, slot.submittedTimeline)) return VK_NULL_HANDLE;
+    HudFrameSlot& slot = sc.slots[sc.slotIndex];
+    if (!waitTimeline(ds, sc.timelineSem.get(), slot.submittedTimeline)) return VK_NULL_HANDLE;
 
-    VkCommandBufferBeginInfo cbbi{};
-    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (ds->drv.BeginCommandBuffer(slot.cmdBuf, &cbbi) != VK_SUCCESS) return VK_NULL_HANDLE;
+    const vk::CommandBufferBeginInfo cbbi{vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+    if (slot.cmdBuf.begin(cbbi, ds.vkDisp) != vk::Result::eSuccess) return VK_NULL_HANDLE;
 
+    const vk::Image swapImg = sc.images[imageIndex];
     cmdTransitionSwapchainImage(
-        ds, slot.cmdBuf, hsc->images[imageIndex], VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        ds, slot.cmdBuf, swapImg, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+        vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+        vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite,
+        vk::ImageLayout::ePresentSrcKHR, vk::ImageLayout::eColorAttachmentOptimal);
 
-    VkRenderingAttachmentInfo colorAtt{};
-    colorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    colorAtt.imageView = hsc->imageViews[imageIndex];
-    colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    vk::RenderingAttachmentInfo colorAtt{};
+    colorAtt.imageView = *sc.imageViews[imageIndex];
+    colorAtt.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+    colorAtt.loadOp = vk::AttachmentLoadOp::eLoad;
+    colorAtt.storeOp = vk::AttachmentStoreOp::eStore;
 
-    VkRenderingInfo rendInfo{};
-    rendInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    rendInfo.renderArea = {{0, 0}, hsc->extent};
-    rendInfo.layerCount = 1;
-    rendInfo.colorAttachmentCount = 1;
-    rendInfo.pColorAttachments = &colorAtt;
-    ds->drv.CmdBeginRendering(slot.cmdBuf, &rendInfo);
+    const vk::RenderingInfo rendInfo{{}, vk::Rect2D{{0, 0}, sc.extent}, 1, 0, 1, &colorAtt};
+    slot.cmdBuf.beginRendering(rendInfo, ds.vkDisp);
 
-    ds->drv.CmdBindPipeline(slot.cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, hsc->pipeline);
+    slot.cmdBuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *sc.pipeline, ds.vkDisp);
 
-    VkDescriptorImageInfo dii{};
-    dii.sampler = VK_NULL_HANDLE;
-    dii.imageView = curTex.view;
-    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-    VkWriteDescriptorSet wds{};
-    wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    const vk::DescriptorImageInfo dii{nullptr, *curTex.view,
+                                      vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::WriteDescriptorSet wds{};
     wds.dstBinding = 0;
     wds.descriptorCount = 1;
-    wds.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    wds.descriptorType = vk::DescriptorType::eSampledImage;
     wds.pImageInfo = &dii;
-    ds->drv.CmdPushDescriptorSetKHR(slot.cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                    hud->pipelineLayout, 0, 1, &wds);
+    slot.cmdBuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, sc.pipelineLayout, 0, wds,
+                                     ds.vkDisp);
 
-    VkViewport vp{};
-    vp.x = 0.0f;
-    vp.y = 0.0f;
-    vp.width = static_cast<float>(hsc->extent.width);
-    vp.height = static_cast<float>(hsc->extent.height);
-    vp.minDepth = 0.0f;
-    vp.maxDepth = 1.0f;
-    ds->drv.CmdSetViewport(slot.cmdBuf, 0, 1, &vp);
+    const auto extentW = static_cast<float>(sc.extent.width);
+    const auto extentH = static_cast<float>(sc.extent.height);
+    const vk::Viewport vp{0.0f, 0.0f, extentW, extentH, 0.0f, 1.0f};
+    slot.cmdBuf.setViewport(0, vp, ds.vkDisp);
 
-    const int32_t scX = std::clamp<int32_t>(hsc->hudOffsetX, 0, int32_t(hsc->extent.width));
-    const int32_t scY = std::clamp<int32_t>(hsc->hudOffsetY, 0, int32_t(hsc->extent.height));
-    VkRect2D scissor{};
-    scissor.offset = {scX, scY};
-    scissor.extent = {std::min<uint32_t>(curTex.width, hsc->extent.width - uint32_t(scX)),
-                      std::min<uint32_t>(curTex.height, hsc->extent.height - uint32_t(scY))};
-    ds->drv.CmdSetScissor(slot.cmdBuf, 0, 1, &scissor);
+    const int32_t scX =
+        std::clamp<int32_t>(sc.hudOffsetX, 0, static_cast<int32_t>(sc.extent.width));
+    const int32_t scY =
+        std::clamp<int32_t>(sc.hudOffsetY, 0, static_cast<int32_t>(sc.extent.height));
+    const vk::Rect2D scissor{
+        {scX, scY},
+        {std::min<uint32_t>(curTex.width, sc.extent.width - static_cast<uint32_t>(scX)),
+         std::min<uint32_t>(curTex.height, sc.extent.height - static_cast<uint32_t>(scY))}};
+    slot.cmdBuf.setScissor(0, scissor, ds.vkDisp);
 
     HudPushConstants pc{};
-    pc.offsetX = hsc->hudOffsetX;
-    pc.offsetY = hsc->hudOffsetY;
+    pc.offsetX = sc.hudOffsetX;
+    pc.offsetY = sc.hudOffsetY;
     pc.width = static_cast<int32_t>(curTex.width);
     pc.height = static_cast<int32_t>(curTex.height);
-    pc.invScreenW = 1.0f / static_cast<float>(hsc->extent.width);
-    pc.invScreenH = 1.0f / static_cast<float>(hsc->extent.height);
-    ds->drv.CmdPushConstants(slot.cmdBuf, hud->pipelineLayout,
-                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                             sizeof(pc), &pc);
+    pc.invScreenW = 1.0f / extentW;
+    pc.invScreenH = 1.0f / extentH;
+    slot.cmdBuf.pushConstants<HudPushConstants>(
+        sc.pipelineLayout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
+        pc, ds.vkDisp);
 
-    ds->drv.CmdDraw(slot.cmdBuf, 4, 1, 0, 0);
-    ds->drv.CmdEndRendering(slot.cmdBuf);
+    slot.cmdBuf.draw(4, 1, 0, 0, ds.vkDisp);
+    slot.cmdBuf.endRendering(ds.vkDisp);
 
     cmdTransitionSwapchainImage(
-        ds, slot.cmdBuf, hsc->images[imageIndex], VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        ds, slot.cmdBuf, swapImg, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+        vk::AccessFlagBits2::eColorAttachmentWrite, vk::PipelineStageFlagBits2::eNone,
+        vk::AccessFlagBits2::eNone, vk::ImageLayout::eColorAttachmentOptimal,
+        vk::ImageLayout::ePresentSrcKHR);
 
-    if (ds->drv.EndCommandBuffer(slot.cmdBuf) != VK_SUCCESS) return disableSwapchainHud();
+    if (slot.cmdBuf.end(ds.vkDisp) != vk::Result::eSuccess) return disableSwapchainHud();
 
     slot.waitSemScratch.resize(pPresentInfo->waitSemaphoreCount);
     for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
-        slot.waitSemScratch[i] = VkSemaphoreSubmitInfo{
-            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            nullptr,
-            pPresentInfo->pWaitSemaphores[i],
-            0,
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            0,
-        };
+        slot.waitSemScratch[i] =
+            vk::SemaphoreSubmitInfo{vk::Semaphore{pPresentInfo->pWaitSemaphores[i]}, 0,
+                                    vk::PipelineStageFlagBits2::eColorAttachmentOutput, 0};
     }
 
-    VkCommandBufferSubmitInfo cmdInfo{};
-    cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-    cmdInfo.commandBuffer = slot.cmdBuf;
+    const vk::CommandBufferSubmitInfo cmdInfo{slot.cmdBuf};
+    const uint64_t nextTimelineVal = sc.timelineCounter + 1;
+    const std::array<vk::SemaphoreSubmitInfo, 2> sigSems = {
+        vk::SemaphoreSubmitInfo{*slot.doneSem, 0,
+                                vk::PipelineStageFlagBits2::eColorAttachmentOutput, 0},
+        vk::SemaphoreSubmitInfo{*sc.timelineSem, nextTimelineVal,
+                                vk::PipelineStageFlagBits2::eAllCommands, 0},
+    };
 
-    const uint64_t nextTimelineVal = hsc->timelineCounter + 1;
-    VkSemaphoreSubmitInfo sigSems[2]{};
-    sigSems[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    sigSems[0].semaphore = slot.doneSem;
-    sigSems[0].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    sigSems[1].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    sigSems[1].semaphore = hsc->timelineSem;
-    sigSems[1].value = nextTimelineVal;
-    sigSems[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-    VkSubmitInfo2 si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    si.waitSemaphoreInfoCount = static_cast<uint32_t>(slot.waitSemScratch.size());
-    si.pWaitSemaphoreInfos = slot.waitSemScratch.data();
-    si.commandBufferInfoCount = 1;
-    si.pCommandBufferInfos = &cmdInfo;
-    si.signalSemaphoreInfoCount = 2;
-    si.pSignalSemaphoreInfos = sigSems;
+    const vk::SubmitInfo2 si{{}, slot.waitSemScratch, cmdInfo, sigSems};
 
     // Submit directly to driver queue so HUD work does not pollute GPU timestamp/busy telemetry.
-    if (ds->drv.QueueSubmit2(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS)
+    if (vk::Queue{queue}.submit2(si, nullptr, ds.vkDisp) != vk::Result::eSuccess)
         return disableSwapchainHud();
 
-    hsc->timelineCounter = nextTimelineVal;
+    sc.timelineCounter = nextTimelineVal;
     slot.submittedTimeline = nextTimelineVal;
     curTex.lastUsedTimeline = nextTimelineVal;
-    hsc->slotIndex = (hsc->slotIndex + 1) % HudSwapchainState::kSlots;
-    return slot.doneSem;
+    sc.slotIndex = (sc.slotIndex + 1) % HudSwapchainState::kSlots;
+    return static_cast<VkSemaphore>(*slot.doneSem);
 }
 
 } // namespace vktuning

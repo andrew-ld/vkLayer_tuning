@@ -25,159 +25,142 @@ bool isSparseBindingEnabled(const VkDeviceCreateInfo* ci) {
     return f2 && f2->features.sparseBinding;
 }
 
-void destroyResourceCache(DeviceState* ds) {
-    for (const auto& c : ds->cache) {
-        if (c.isImage && c.image != VK_NULL_HANDLE)
-            ds->drv.DestroyImage(ds->device, c.image, nullptr);
-        else if (!c.isImage && c.buffer != VK_NULL_HANDLE)
-            ds->drv.DestroyBuffer(ds->device, c.buffer, nullptr);
-    }
-    ds->cache.clear();
-    ds->cacheIndex.clear();
-    ds->cacheFree.clear();
-    ds->cacheFifo.clear();
-    ds->stats.resCached.store(0, std::memory_order_relaxed);
+void destroyResourceCacheLocked(DeviceState& ds, LockProof<DeviceLock>) VKT_REQUIRES(ds.mtx) {
+    ds.res.cache.clear();
+    ds.res.cacheIndex.clear();
+    ds.res.cacheFree.clear();
+    ds.res.cacheFifo.clear();
+    ds.stats.resCached.store(0, std::memory_order_relaxed);
 }
 
-void destroyQuarantinedMemory(DeviceState* ds) {
-    std::lock_guard<std::mutex> memLk(ds->memMtx);
-    for (auto& entry : ds->mem) {
-        MemoryRec& rec = entry.second;
-        if (rec.quarantined) {
-            if (rec.persistentBase != nullptr && ds->drv.UnmapMemory) {
-                ds->drv.UnmapMemory(ds->device, rec.handle);
-                rec.persistentBase = nullptr;
-            }
-            if (ds->drv.FreeMemory)
-                ds->drv.FreeMemory(ds->device, rec.handle, rec.hasAlloc ? &rec.alloc : nullptr);
-        }
+void destroyQuarantinedMemory(DeviceState& ds) {
+    HandleMap<MemoryKey, MemoryRec> recordsToDrop;
+    {
+        TaggedLock memLk(ds.mem.mtx);
+        recordsToDrop.swap(ds.mem.records);
+        ds.mem.trackers.clear();
+        ds.mem.pools.clear();
+        ds.mem.quarantine.clear();
+        ds.mem.hostQuarantine.clear();
+        ds.mem.nonCacheableQuarantine.clear();
     }
-    ds->mem.clear();
-    ds->memTrackers.clear();
+    recordsToDrop.clear();
 }
 
 } // namespace
 
-DevicePtr deviceCreate(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
-                       const VkDeviceCreateInfo* ci, const DriverFns* fns, const Config* cfg) {
-    DevicePtr ds(new DeviceState());
-    ds->instance = instance;
-    ds->phys = phys;
-    ds->device = device;
-    ds->drv = *fns;
-    ds->cfg = cfg ? *cfg : Config::fromEnv();
-    ds->clock.init(&ds->drv, device);
+DevicePtr deviceCreate(DeviceInit init, const VkDeviceCreateInfo* ci) {
+    if (!init.drv.AllocateMemory || !init.drv.FreeMemory || !init.drv.MapMemory ||
+        !init.drv.UnmapMemory)
+        init.cfg.hostPool.enabled = false;
+    if (!init.drv.CreateFence || !init.drv.DestroyFence || !init.drv.ResetFences)
+        init.cfg.fencePool.enabled = false;
 
-    if (!ds->drv.AllocateMemory || !ds->drv.FreeMemory || !ds->drv.MapMemory ||
-        !ds->drv.UnmapMemory)
-        ds->cfg.hostPool = false;
-    if (!ds->drv.CreateFence || !ds->drv.DestroyFence || !ds->drv.ResetFences)
-        ds->cfg.fencePool = false;
-
-    if (!hasRequiredSparseFns(ds->drv)) {
-        logMsg(ds->cfg, "missing driver entry points, running as pass-through");
-        ds->cfg.enabled = false;
-    } else if (ds->cfg.enabled && !isSparseBindingEnabled(ci)) {
-        logMsg(ds->cfg, "device does not enable sparseBinding, running as pass-through");
-        ds->cfg.enabled = false;
+    if (init.cfg.sparse.enabled && !hasRequiredSparseFns(init.drv)) {
+        logMsg(init.cfg, "missing driver entry points, running as pass-through");
+        init.cfg.sparse.enabled = false;
+    } else if (init.cfg.sparse.enabled && !isSparseBindingEnabled(ci)) {
+        logMsg(init.cfg, "device does not enable sparseBinding, running as pass-through");
+        init.cfg.sparse.enabled = false;
     }
-    if (ds->cfg.enabled || ds->cfg.hostPool || ds->cfg.fencePool) {
-        logMsg(ds->cfg,
-               "active (sparse %d, quarantine %llu MB, hostPool %d/%llu MB, fencePool %d/%u)",
-               int(ds->cfg.enabled), asUll(ds->cfg.quarantineBudget >> 20), int(ds->cfg.hostPool),
-               asUll(ds->cfg.hostPoolBudget >> 20), int(ds->cfg.fencePool), ds->cfg.fencePoolMax);
+
+    auto ds = std::make_unique<DeviceState>(std::move(init));
+
+    if (ds->cfg.anyCacheEnabled()) {
+        logMsg(ds->cfg, "active (sparse {}, quarantine {} MB, hostPool {}/{} MB, fencePool {}/{})",
+               ds->cfg.sparse.enabled ? 1 : 0, ds->cfg.sparse.quarantineBudget >> 20u,
+               ds->cfg.hostPool.enabled ? 1 : 0, ds->cfg.hostPool.budget >> 20u,
+               ds->cfg.fencePool.enabled ? 1 : 0, ds->cfg.fencePool.max);
+    }
+    if (ds->cfg.pacer.enabled && ds->pacer.caps.supported) {
+        logMsg(ds->cfg, "frame pacer active (dynamic auto VRR, 64-bit HW GPU timestamps, "
+                        "hostQueryReset, sync2)");
     }
     return ds;
 }
 
-void DeviceState::attachMemory(uint64_t key) {
-    std::lock_guard<std::mutex> lk(memMtx);
-    memTrackers[key]++;
+void DeviceState::attachMemory(MemoryKey key) {
+    TaggedLock lk(mem.mtx);
+    mem.trackers[key]++;
 }
 
-void DeviceState::detachMemory(uint64_t key) {
-    std::lock_guard<std::mutex> lk(memMtx);
-    auto it = memTrackers.find(key);
-    if (it != memTrackers.end() && --it->second == 0) memTrackers.erase(it);
+void DeviceState::detachMemory(MemoryKey key) {
+    TaggedLock lk(mem.mtx);
+    auto it = mem.trackers.find(key);
+    if (it != mem.trackers.end() && --it->second == 0) mem.trackers.erase(it);
 }
 
-void DeviceState::markUncacheable(uint64_t key) {
-    std::lock_guard<std::mutex> lk(memMtx);
-    auto it = mem.find(key);
-    if (it != mem.end() && it->second.cacheable) {
+void DeviceState::markUncacheable(MemoryKey key) {
+    TaggedLock lk(mem.mtx);
+    auto it = mem.records.find(key);
+    if (it != mem.records.end() && it->second.cacheable) {
         it->second.cacheable = false;
-        if (it->second.quarantined && it->second.inPool && !it->second.dirtyPool) {
-            it->second.dirtyPool = true;
-            dirtyPoolCount.fetch_add(1, std::memory_order_relaxed);
-        }
+        std::visit(
+            [this](auto& st) {
+                using T = std::decay_t<decltype(st)>;
+                if constexpr (std::same_as<T, MemQuarantinedDevicePool> ||
+                              std::same_as<T, MemQuarantinedHostPool>) {
+                    if (st.inPool && !st.dirty) {
+                        st.dirty = true;
+                        mem.dirtyPoolCount.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            },
+            it->second.state);
     }
 }
 
-void deviceDestroy(DeviceState* ds) {
-    if (!ds) return;
-    hudDeviceDestroy(ds);
-    if (!ds->cfg.enabled) {
-        if (ds->drv.DeviceWaitIdle &&
-            (loadRelaxed(ds->hostPoolBytes) > 0 || loadRelaxed(ds->sync.fencePoolCount) > 0))
-            ds->drv.DeviceWaitIdle(ds->device);
-        syncDeviceDestroy(ds);
-        destroyQuarantinedMemory(ds);
-        ds->pools.clear();
-        ds->hostQuarantine.clear();
-        ds->hostPoolBytes.store(0, std::memory_order_relaxed);
-        if (ds->cfg.paceEnabled || ds->cfg.hostPool || ds->cfg.fencePool) deviceReport(ds);
-        pacerDeviceDestroy(ds);
-        ds->clock.destroy();
-        delete ds;
+DeviceState::~DeviceState() {
+    hudDeviceDestroy(*this);
+    if (!cfg.sparse.enabled) {
+        if (drv.DeviceWaitIdle &&
+            (loadRelaxed(mem.hostPoolBytes) > 0 || loadRelaxed(sync.fencePoolCount) > 0))
+            drv.DeviceWaitIdle(device);
+        syncDeviceDestroy(*this);
+        destroyQuarantinedMemory(*this);
+        mem.hostPoolBytes.store(0, std::memory_order_relaxed);
+        if (cfg.anyStatsEnabled()) deviceReport(*this);
+        pacerDeviceDestroy(*this);
+        clock.destroy();
         return;
     }
 
-    if (ds->drv.DeviceWaitIdle) ds->drv.DeviceWaitIdle(ds->device);
-    ds->clock.allIdle();
-    syncDeviceDestroy(ds);
-    destroyResourceCache(ds);
+    if (drv.DeviceWaitIdle) drv.DeviceWaitIdle(device);
+    clock.allIdle();
+    syncDeviceDestroy(*this);
 
-    std::vector<DeferredResDestroy> pendingRes;
     {
-        std::lock_guard<std::mutex> lk(ds->mtx);
-        releaseAllPendingLocked(ds);
-        collectReadyResDestroysLocked(ds, pendingRes);
-        for (VkFence f : ds->freeReleaseFences) {
-            if (f != VK_NULL_HANDLE && ds->drv.DestroyFence)
-                ds->drv.DestroyFence(ds->device, f, nullptr);
-        }
-        ds->freeReleaseFences.clear();
+        std::vector<DeferredResDestroy> pendingRes;
+        TaggedLock lk(mtx);
+        destroyResourceCacheLocked(*this, lk.proof());
+        releaseAllPendingLocked(*this, lk.proof());
+        collectReadyResDestroysLocked(*this, lk.proof(), pendingRes);
+        sparse.freeReleaseFences.clear();
     }
-    destroyDeferredResources(ds, pendingRes);
-    destroyQuarantinedMemory(ds);
+    destroyQuarantinedMemory(*this);
 
-    ds->pools.clear();
-    ds->quarantine.clear();
-    ds->hostQuarantine.clear();
-    ds->nonCacheableQuarantine.clear();
-    ds->quarantineBytes.store(0, std::memory_order_relaxed);
-    ds->hostPoolBytes.store(0, std::memory_order_relaxed);
-    ds->sparseQuarantineCount.store(0, std::memory_order_relaxed);
-    ds->nonCacheableCount.store(0, std::memory_order_relaxed);
-    ds->dirtyPoolCount.store(0, std::memory_order_relaxed);
-    ds->pendingReleaseCount.store(0, std::memory_order_relaxed);
-    ds->releaseBusyCount.store(0, std::memory_order_relaxed);
-    ds->deferredDestroyCount.store(0, std::memory_order_relaxed);
-    ds->freePendingReleases.clear();
-    ds->releaseBusyBuffers.clear();
-    ds->releaseBusyImages.clear();
-    ds->deferredResDestroys.clear();
-    ds->retained.clear();
-    ds->retainedBytes = 0;
-    ds->retainedBytesAtomic.store(0, std::memory_order_relaxed);
-    ds->imageTrackers.clear();
-    ds->bufferTrackers.clear();
-    ds->trackerById.clear();
+    mem.quarantineBytes.store(0, std::memory_order_relaxed);
+    mem.hostPoolBytes.store(0, std::memory_order_relaxed);
+    mem.sparseQuarantineCount.store(0, std::memory_order_relaxed);
+    mem.nonCacheableCount.store(0, std::memory_order_relaxed);
+    mem.dirtyPoolCount.store(0, std::memory_order_relaxed);
+    sparse.pendingReleaseCount.store(0, std::memory_order_relaxed);
+    sparse.releaseBusyCount.store(0, std::memory_order_relaxed);
+    deferredDestroyCount.store(0, std::memory_order_relaxed);
+    sparse.freePendingReleases.clear();
+    sparse.releaseBusyBuffers.clear();
+    sparse.releaseBusyImages.clear();
+    res.deferredDestroys.clear();
+    sparse.retained.clear();
+    sparse.retainedBytes = 0;
+    sparse.retainedBytesAtomic.store(0, std::memory_order_relaxed);
+    sparse.imageTrackers.clear();
+    sparse.bufferTrackers.clear();
+    sparse.trackerById.clear();
 
-    ds->clock.destroy();
-    deviceReport(ds);
-    pacerDeviceDestroy(ds);
-    delete ds; // reached through DeviceStateDeleter
+    clock.destroy();
+    deviceReport(*this);
+    pacerDeviceDestroy(*this);
 }
 
 } // namespace vktuning

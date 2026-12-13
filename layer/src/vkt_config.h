@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vulkan/vulkan.h>
 
@@ -9,22 +10,22 @@
 
 namespace vktuning {
 
-inline constexpr VkDeviceSize mbToBytes(uint64_t mb) {
-    constexpr uint64_t kMaxMb = UINT64_MAX >> 20;
-    return VkDeviceSize(mb > kMaxMb ? kMaxMb : mb) << 20;
+[[nodiscard]] constexpr VkDeviceSize mbToBytes(uint64_t mb) {
+    constexpr uint64_t kMaxMb = UINT64_MAX >> 20u;
+    return static_cast<VkDeviceSize>(mb > kMaxMb ? kMaxMb : mb) << 20u;
 }
 
-using EnvLookupFn = const char* (*)(void* user, const char* name);
+using EnvLookupFn = std::move_only_function<const char*(const char*) const>;
 
-struct Config {
-    // Logging and statistics.
-    bool log = true;       // configuration and statistics on stderr
+struct LogConfig {
+    bool enabled = true;   // configuration and statistics on stderr
     bool statsFile = true; // append statistics to statsFilePath
     std::string statsFilePath = kDefaultStatsFile;
     // Presented frames between statistics lines; 0 reports only at device exit.
     uint32_t statsEveryFrames = kDefaultStatsEveryFrames;
+};
 
-    // Sparse bind cache & memory quarantine.
+struct SparseConfig {
     bool enabled = true;         // sparse bind cache active (cleared if sparseBinding unused)
     bool deferUnbind = true;     // keep unbound tiles mapped
     bool resourceCache = true;   // resurrect identical destroyed resources
@@ -32,29 +33,51 @@ struct Config {
     uint32_t resourceCacheMax = kDefaultResourceCacheMax;
     VkDeviceSize quarantineBudget = mbToBytes(kDefaultBudgetMb);
     VkDeviceSize retainedBudget = mbToBytes(kDefaultBudgetMb);
+};
 
-    // Host-visible staging memory pool & persistent CPU mappings.
-    bool hostPool = true;
-    VkDeviceSize hostPoolBudget = mbToBytes(kDefaultHostPoolMb);
+struct HostPoolConfig {
+    bool enabled = true;
+    VkDeviceSize budget = mbToBytes(kDefaultHostPoolMb);
+};
 
-    // Fence handle pooling.
-    bool fencePool = true;
-    uint32_t fencePoolMax = kDefaultFencePoolMax;
+struct FencePoolConfig {
+    bool enabled = true;
+    uint32_t max = kDefaultFencePoolMax;
+};
 
-    // Dynamic VRR hardware frame pacer.
-    bool paceEnabled = true;
-    double paceMinVrrHz = 0.0; // 0 = auto-detected from DRM/EDID
-    uint64_t paceSpinUs = kDefaultPaceSpinUs;
-    uint64_t paceHeadroomUs = 0; // 0 = adaptive auto headroom
+struct PacerConfig {
+    bool enabled = true;
+    double minVrrHz = 0.0; // 0 = auto-detected from DRM/EDID
+    Micros spin = kDefaultPaceSpin;
+    Micros headroom{0}; // 0 = adaptive auto headroom
+};
 
-    // PangoCairo HUD overlay (1:1 native resolution, low-priority render thread).
-    bool hudEnabled = true;
-    uint32_t hudRefreshMs = kDefaultHudRefreshMs;
-    float hudOpacity = kDefaultHudOpacity;
-    uint32_t hudToggleKey = kDefaultHudToggleKey;
+struct HudConfig {
+    bool enabled = true;
+    Millis refresh = kDefaultHudRefresh;
+    float opacity = kDefaultHudOpacity;
+    uint32_t toggleKey = kDefaultHudToggleKey;
+};
 
-    static Config fromEnv();
-    static Config fromLookup(EnvLookupFn lookup, void* user);
+struct Config {
+    LogConfig log;
+    SparseConfig sparse;
+    HostPoolConfig hostPool;
+    FencePoolConfig fencePool;
+    PacerConfig pacer;
+    HudConfig hud;
+
+    [[nodiscard]] bool anyCacheEnabled() const noexcept {
+        return sparse.enabled || hostPool.enabled || fencePool.enabled;
+    }
+    [[nodiscard]] bool anyStatsEnabled() const noexcept {
+        return anyCacheEnabled() || pacer.enabled;
+    }
+    [[nodiscard]] bool anyEnabled() const noexcept { return anyStatsEnabled() || hud.enabled; }
+
+    [[nodiscard]] static Config disabled(LogConfig logCfg = {});
+    [[nodiscard]] static Config fromEnv();
+    [[nodiscard]] static Config fromLookup(const EnvLookupFn& lookup);
 };
 
 } // namespace vktuning

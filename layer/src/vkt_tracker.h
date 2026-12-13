@@ -3,14 +3,29 @@
 #pragma once
 
 #include <cstdint>
-#include <unordered_map>
+#include <optional>
 #include <vector>
 #include <vulkan/vulkan.h>
 
 #include "vkt_constants.h"
-#include "vkt_util.h"
+#include "vkt_util_containers.h"
+#include "vkt_util_lock.h"
+#include "vkt_util_vk.h"
 
 namespace vktuning {
+
+struct TileCoord {
+    uint32_t mip = 0;
+    uint32_t layer = 0;
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t z = 0;
+};
+
+struct TileGeometry {
+    VkOffset3D origin{};
+    VkExtent3D extent{};
+};
 
 struct BindRecord {
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -25,7 +40,7 @@ struct BindRecord {
     uint32_t flags = 0;
     bool isImageRegion = false;
 
-    bool operator==(const BindRecord& o) const;
+    bool operator==(const BindRecord&) const = default;
 };
 
 // Packed 4-byte page entry: bits 0..29 record index (kRecUnknown if unknown),
@@ -61,7 +76,7 @@ struct MipLayout {
 // Pages whose binding was kept after an unbind.  Stores the expected record by
 // value so record-table compaction never invalidates it.
 struct RetainEvent {
-    uint64_t trackerId = 0;
+    TrackerId trackerId{};
     BindRecord expected;
     uint32_t firstPage = 0;
     uint32_t pageCount = 0;
@@ -71,18 +86,23 @@ struct RetainEvent {
 // allocation still bound?" is one lookup rather than a scan over pages.
 struct MemRefSink {
     virtual ~MemRefSink() = default;
-    virtual void attachMemory(uint64_t key) = 0;
-    virtual void detachMemory(uint64_t key) = 0;
+    virtual void attachMemory(MemoryKey key) = 0;
+    virtual void detachMemory(MemoryKey key) = 0;
     // Prevents pool reuse of memories touched by untracked, opaque, or partial
     // binds without pinning them until resource destruction.
-    virtual void markUncacheable(uint64_t key) = 0;
+    virtual void markUncacheable(MemoryKey key) = 0;
+};
+
+// Lock tag in the device lock hierarchy (level 3; see vkt_device.h).
+struct TrackerLock {
+    static constexpr uint32_t kLevel = 3;
 };
 
 class Tracker {
 public:
     // Guards this resource's page table.
-    SpinLock mtx;
-    uint64_t id = 0;
+    TaggedMutex<TrackerLock, SpinLock> mtx;
+    TrackerId id{};
     bool isImage = false;
     bool trackingEnabled = true;
     bool hasUntrackedBinds = false;
@@ -104,7 +124,7 @@ public:
 
     void setSink(MemRefSink* s) { sink = s; }
     // Live pages bound to one memory, for tests and assertions.
-    uint32_t pagesFor(uint64_t key) const;
+    uint32_t pagesFor(MemoryKey key) const;
     // True while any tracked page, deferred-unbind error pin, or untracked bind
     // may still map memory.
     bool hasLivePages() const {
@@ -141,12 +161,10 @@ public:
     void markReleased(uint32_t page);
     void markReleasedTile(uint32_t page, uint32_t mip, uint32_t layer);
 
-    VkDeviceSize pageByteSize() const { return isImage ? tileByteSize : pageSize; }
+    [[nodiscard]] VkDeviceSize pageByteSize() const { return isImage ? tileByteSize : pageSize; }
 
-    bool decodeTile(uint32_t page, uint32_t* mip, uint32_t* layer, uint32_t* x, uint32_t* y,
-                    uint32_t* z) const;
-    void tileGeometry(uint32_t mip, uint32_t x, uint32_t y, uint32_t z, VkOffset3D* origin,
-                      VkExtent3D* extent) const;
+    [[nodiscard]] std::optional<TileCoord> decodeTile(uint32_t page) const;
+    [[nodiscard]] TileGeometry tileGeometry(const TileCoord& tile) const;
 
 private:
     struct OpaquePage {
@@ -156,16 +174,16 @@ private:
     };
 
     // Live pages per memory handle; the sink hears only zero crossings.
-    std::unordered_map<uint64_t, uint32_t> memPages;
-    std::unordered_map<uint64_t, OpaquePage> opaquePages;
+    HandleMap<MemoryKey, uint32_t> memPages;
+    HandleMap<uint64_t, OpaquePage> opaquePages;
     // Populated only on driver bind failure for memories that already had
     // deferred unbinds, so they are never freed while still mapped on the GPU.
-    std::vector<uint64_t> errorPinnedMems;
+    std::vector<MemoryKey> errorPinnedMems;
 
     void setRecord(uint32_t page, uint32_t rec, bool noDefer = false);
     void setPendingUnbind(uint32_t page, bool val);
-    void addMemRef(uint64_t key);
-    void subMemRef(uint64_t key);
+    void addMemRef(MemoryKey key);
+    void subMemRef(MemoryKey key);
 
     size_t recordCap() const;
     static uint64_t hashRecord(const BindRecord& r);
@@ -176,9 +194,9 @@ private:
     uint32_t internUnboundBuffer(VkDeviceSize resourceOffset, VkDeviceSize size, uint32_t flags);
     uint32_t internUnboundTile(uint32_t mip, uint32_t layer);
     bool bufferMatches(const BindRecord& rec, const VkSparseMemoryBind& bind, uint32_t page) const;
-    bool imageMatches(const BindRecord& rec, const BindRecord& cand, int64_t tx0, int64_t ty0,
-                      int64_t tz0, int64_t cTilesX, int64_t cTilesY, int64_t tx, int64_t ty,
-                      int64_t tz) const;
+    bool imageMatches(const BindRecord& rec, const BindRecord& cand, uint32_t tx0, uint32_t ty0,
+                      uint32_t tz0, uint32_t cTilesX, uint32_t cTilesY, uint32_t tx, uint32_t ty,
+                      uint32_t tz) const;
     void emitRetains(uint32_t p0, uint32_t p1, std::vector<RetainEvent>& out);
 
     // Open addressing over `records`: slot + 1, zero empty.

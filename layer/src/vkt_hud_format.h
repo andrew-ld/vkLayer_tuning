@@ -2,10 +2,11 @@
 #pragma once
 
 #include <cairo/cairo.h>
-#include <vulkan/vulkan.h>
+#include <vulkan/vulkan.hpp>
 
-#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string_view>
 
 namespace vktuning {
 
@@ -20,34 +21,28 @@ enum class HudPaintSpace : uint8_t {
 
 struct HudPixelFormat {
     bool valid = false;
-    VkFormat vkFormat = VK_FORMAT_UNDEFINED;
-    VkComponentMapping swizzle{VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-                               VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+    vk::Format vkFormat = vk::Format::eUndefined;
+    vk::ComponentMapping swizzle{};
     cairo_format_t cairoFormat = CAIRO_FORMAT_INVALID;
     uint32_t gpuBytesPerPixel = 0;
     HudPaintSpace paintSpace = HudPaintSpace::Srgb;
 
-    bool operator==(const HudPixelFormat& o) const {
-        return valid == o.valid && vkFormat == o.vkFormat && swizzle.r == o.swizzle.r &&
-               swizzle.g == o.swizzle.g && swizzle.b == o.swizzle.b && swizzle.a == o.swizzle.a &&
-               cairoFormat == o.cairoFormat && gpuBytesPerPixel == o.gpuBytesPerPixel &&
-               paintSpace == o.paintSpace;
-    }
-    bool operator!=(const HudPixelFormat& o) const { return !(*this == o); }
+    bool operator==(const HudPixelFormat&) const = default;
 };
 
-using FormatFeaturesQueryFn = VkFormatFeatureFlags2 (*)(void* user, VkFormat fmt);
+using FormatFeaturesQueryFn = std::move_only_function<vk::FormatFeatureFlags2(vk::Format) const>;
 
 // Selects the optimal 4-channel alpha-bearing HUD format for a swapchain and physical device using
 // Vulkan 1.3 optimal-tiling feature queries (VkFormatProperties3 + HOST_IMAGE_TRANSFER_BIT).
 // Guarantees hardware blending on the swapchain, zero CPU/shader conversions, and no fallbacks.
-HudPixelFormat selectOptimalHudFormat(VkFormat swapchainFormat, VkColorSpaceKHR swapchainColorSpace,
-                                      FormatFeaturesQueryFn queryFeatures, void* user);
+[[nodiscard]] HudPixelFormat selectOptimalHudFormat(vk::Format swapchainFormat,
+                                                    vk::ColorSpaceKHR swapchainColorSpace,
+                                                    const FormatFeaturesQueryFn& queryFeatures);
 
-HudPixelFormat selectOptimalHudFormat(PFN_vkGetPhysicalDeviceFormatProperties2 getProps2,
-                                      VkPhysicalDevice phys, VkFormat swapchainFormat,
-                                      VkColorSpaceKHR swapchainColorSpace);
+[[nodiscard]] HudPixelFormat
+selectOptimalHudFormat(PFN_vkGetPhysicalDeviceFormatProperties2 getProps2, VkPhysicalDevice phys,
+                       vk::Format swapchainFormat, vk::ColorSpaceKHR swapchainColorSpace);
 
-const char* hudFormatName(VkFormat fmt);
+[[nodiscard]] std::string_view hudFormatName(vk::Format fmt);
 
 } // namespace vktuning

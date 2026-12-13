@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cpuid.h>
 #include <ctime>
+#include <mutex>
 #include <sys/prctl.h>
 
 #include "vkt_util.h"
@@ -13,8 +14,8 @@ namespace vktuning {
 
 namespace {
 
-constexpr uint64_t kMinTscScaleQ32 = 1ull << 31;  // 0.5 GHz floor
-constexpr uint64_t kMaxTscScaleQ32 = 10ull << 32; // 10.0 GHz ceiling
+constexpr uint64_t kMinTscScaleQ32 = 1ull << 31u;  // 0.5 GHz floor
+constexpr uint64_t kMaxTscScaleQ32 = 10ull << 32u; // 10.0 GHz ceiling
 
 std::atomic<uint64_t> gTscScaleQ32{0};
 std::atomic<uint32_t> gTscRefineCount{0};
@@ -29,17 +30,15 @@ CpuWaitInfo detectCpuWaitInfo() {
 
     if (__get_cpuid_max(0x80000000u, nullptr) >= 0x80000007u) {
         if (__get_cpuid(0x80000001u, &a, &b, &c, &d)) {
-            info.hasMwaitx = (c & (1u << 29)) != 0;
-            info.hasRdtscp = (d & (1u << 27)) != 0;
+            info.hasMwaitx = (c & (1u << 29u)) != 0;
+            info.hasRdtscp = (d & (1u << 27u)) != 0;
         }
         if (__get_cpuid(0x80000007u, &a, &b, &c, &d)) {
-            info.hasInvariantTsc = (d & (1u << 8)) != 0;
+            info.hasInvariantTsc = (d & (1u << 8u)) != 0;
         }
     }
-    if (__get_cpuid_max(0u, nullptr) >= 7u) {
-        if (__get_cpuid_count(7u, 0u, &a, &b, &c, &d)) {
-            info.hasTpause = (c & (1u << 5)) != 0;
-        }
+    if (__get_cpuid_max(0u, nullptr) >= 7u && __get_cpuid_count(7u, 0u, &a, &b, &c, &d)) {
+        info.hasTpause = (c & (1u << 5u)) != 0;
     }
 
     if (!info.hasRdtscp || !info.hasInvariantTsc) {
@@ -51,8 +50,8 @@ CpuWaitInfo detectCpuWaitInfo() {
 
 uint64_t computeScaleQ32(uint64_t tscDelta, uint64_t nsDelta) {
     if (tscDelta == 0 || nsDelta == 0) return 0;
-    const unsigned __int128 num = static_cast<unsigned __int128>(tscDelta) << 32;
-    const uint64_t scale = static_cast<uint64_t>(num / nsDelta);
+    const u128 num = static_cast<u128>(tscDelta) << 32u;
+    const auto scale = static_cast<uint64_t>(num / nsDelta);
     if (scale < kMinTscScaleQ32 || scale > kMaxTscScaleQ32) return 0;
     return scale;
 }
@@ -67,8 +66,8 @@ inline void cpuMwaitX(uint32_t maxTicks) {
 }
 
 inline void cpuTpauseC01(uint64_t targetTsc) {
-    const uint32_t lo = static_cast<uint32_t>(targetTsc);
-    const uint32_t hi = static_cast<uint32_t>(targetTsc >> 32);
+    const auto lo = static_cast<uint32_t>(targetTsc);
+    const auto hi = static_cast<uint32_t>(targetTsc >> 32u);
     const uint32_t ctrl = 1u; // C0.1 lowest wake latency
     asm volatile("tpause %0" : : "r"(ctrl), "a"(lo), "d"(hi) : "cc", "memory");
 }
@@ -80,16 +79,16 @@ void setThreadMinTimerSlack() {
     configured = true;
 }
 
-void refineTscTicksPerNs(uint64_t tscDelta, uint64_t nsDelta) {
-    if (gTscRefineCount.load(std::memory_order_relaxed) >= 4) return;
-    const uint64_t scale = computeScaleQ32(tscDelta, nsDelta);
+void refineTscTicksPerNs(uint64_t tscDelta, Nanos elapsed) {
+    if (gTscRefineCount.load(std::memory_order_relaxed) >= 4 || elapsed <= Nanos::zero()) return;
+    const uint64_t scale = computeScaleQ32(tscDelta, toNsU64(elapsed));
     if (scale == 0) return;
     gTscScaleQ32.store(scale, std::memory_order_relaxed);
     gTscRefineCount.fetch_add(1, std::memory_order_relaxed);
 }
 
-void cpuTimedWait(uint64_t remainingNs, uint64_t nowTsc, const std::atomic<bool>* cancel) {
-    if (remainingNs <= kCpuTimedWaitMinNs) {
+void cpuTimedWait(Nanos remaining, uint64_t nowTsc, const std::atomic<bool>* cancel) {
+    if (remaining <= kCpuTimedWaitMin) {
         cpuPause();
         return;
     }
@@ -100,15 +99,15 @@ void cpuTimedWait(uint64_t remainingNs, uint64_t nowTsc, const std::atomic<bool>
     }
 
     const CpuWaitInfo& info = cpuWaitInfo();
-    const uint64_t waitNs = remainingNs - kCpuTimedWaitGuardNs;
-    const uint64_t ticks = nsToTscTicks(waitNs, scale);
+    const Nanos waitDur = remaining - kCpuTimedWaitGuard;
+    const uint64_t ticks = nsToTscTicks(waitDur, scale);
     if (ticks == 0) {
         cpuPause();
         return;
     }
 
     if (info.hasMwaitx) {
-        const uint32_t maxTicks = static_cast<uint32_t>(std::min<uint64_t>(ticks, kMaxMwaitxTicks));
+        const auto maxTicks = static_cast<uint32_t>(std::min<uint64_t>(ticks, kMaxMwaitxTicks));
         alignas(64) uint64_t localWatch = 0;
         const void* watchAddr =
             cancel ? static_cast<const void*>(cancel) : static_cast<const void*>(&localWatch);
@@ -133,10 +132,10 @@ void cpuTimedWait(uint64_t remainingNs, uint64_t nowTsc, const std::atomic<bool>
 
 // ------------------------------------------------------------- monotonic & TSC
 
-uint64_t monoNowNs() {
+MonoTime MonoClock::now() noexcept {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return uint64_t(ts.tv_sec) * kSec + uint64_t(ts.tv_nsec);
+    return MonoTime{Secs{ts.tv_sec} + Nanos{ts.tv_nsec}};
 }
 
 const CpuWaitInfo& cpuWaitInfo() {
@@ -151,20 +150,20 @@ uint64_t tscScaleQ32() {
     const CpuWaitInfo& info = cpuWaitInfo();
     if (!info.hasRdtscp || !info.hasInvariantTsc) return 0;
 
-    std::call_once(gTscInitOnce, []() {
+    std::call_once(gTscInitOnce, [] {
         setThreadMinTimerSlack();
-        const uint64_t t0 = monoNowNs();
+        const MonoTime t0 = MonoClock::now();
         const uint64_t c0 = readTscP();
         struct timespec req{};
-        req.tv_nsec = static_cast<long>(300 * kUs);
+        req.tv_nsec = Nanos{kTscCalibSleep}.count();
         int rc = 0;
         do {
             rc = clock_nanosleep(CLOCK_MONOTONIC, 0, &req, &req);
         } while (rc == EINTR);
-        const uint64_t t1 = monoNowNs();
+        const MonoTime t1 = MonoClock::now();
         const uint64_t c1 = readTscP();
         if (t1 > t0 && c1 > c0) {
-            const uint64_t initScale = computeScaleQ32(c1 - c0, t1 - t0);
+            const uint64_t initScale = computeScaleQ32(c1 - c0, toNsU64(t1 - t0));
             if (initScale != 0) gTscScaleQ32.store(initScale, std::memory_order_relaxed);
         }
     });
@@ -173,137 +172,139 @@ uint64_t tscScaleQ32() {
 
 // ------------------------------------------------------------- CalibratedClock
 
-void CalibratedClock::update(uint64_t devTick, uint64_t monoNs, uint64_t maxDeviationNs,
-                             uint64_t nowNs) {
-    if (monoNs == 0 || maxDeviationNs > kMaxCalibDeviationNs) return;
+void CalibratedClock::update(uint64_t devTick, MonoTime mono, Nanos maxDeviation, MonoTime now) {
+    if (mono == MonoTime{} || maxDeviation > kMaxCalibDeviation) return;
     refDevTick = devTick;
-    refDevNs = static_cast<uint64_t>(double(devTick) * double(timestampPeriod));
-    refMonoNs = monoNs;
-    lastCalibNs = nowNs;
+    refDevNs = static_cast<uint64_t>(static_cast<double>(devTick) * timestampPeriod);
+    refMono = mono;
+    lastCalib = now;
     valid = true;
 }
 
-uint64_t CalibratedClock::deviceTickToMono(uint64_t devTick) const {
-    if (devTick == 0 || !valid) return 0;
-    const int64_t tickDelta = static_cast<int64_t>(devTick - refDevTick);
-    const double deltaDouble = double(tickDelta) * double(timestampPeriod);
-    const double deltaLimit = double(kMaxCalibDeltaNs);
-    if (deltaDouble < -deltaLimit || deltaDouble > deltaLimit) return 0;
-    const int64_t mono = static_cast<int64_t>(refMonoNs) + static_cast<int64_t>(deltaDouble);
-    return mono > 0 ? static_cast<uint64_t>(mono) : 0;
+std::optional<MonoTime> CalibratedClock::deviceTickToMono(uint64_t devTick) const {
+    if (devTick == 0 || !valid) return std::nullopt;
+    const auto tickDelta = static_cast<int64_t>(devTick - refDevTick);
+    const NanosF delta{static_cast<double>(tickDelta) * timestampPeriod};
+    if (delta < -kMaxCalibDelta || delta > kMaxCalibDelta) return std::nullopt;
+    const MonoTime mono = refMono + std::chrono::duration_cast<Nanos>(delta);
+    return mono > MonoTime{} ? std::optional<MonoTime>{mono} : std::nullopt;
 }
 
-uint64_t CalibratedClock::queueEndToMono(uint64_t rawQueueEndNs, VkTimeDomainKHR domain) const {
-    if (rawQueueEndNs == 0) return 0;
+std::optional<MonoTime> CalibratedClock::queueEndToMono(uint64_t rawQueueEndNs,
+                                                        VkTimeDomainKHR domain) const {
+    if (rawQueueEndNs == 0) return std::nullopt;
     if (domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR ||
         domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR)
-        return rawQueueEndNs;
-    if (!valid) return 0;
-    const int64_t deltaNs = static_cast<int64_t>(rawQueueEndNs - refDevNs);
-    if (deltaNs < -kMaxCalibDeltaNs || deltaNs > kMaxCalibDeltaNs) return 0;
-    const int64_t mono = static_cast<int64_t>(refMonoNs) + deltaNs;
-    return mono > 0 ? static_cast<uint64_t>(mono) : 0;
+        return fromRawMonoNs(rawQueueEndNs);
+    if (!valid) return std::nullopt;
+    const Nanos delta{static_cast<int64_t>(rawQueueEndNs - refDevNs)};
+    if (delta < -kMaxCalibDelta || delta > kMaxCalibDelta) return std::nullopt;
+    const MonoTime mono = refMono + delta;
+    return mono > MonoTime{} ? std::optional<MonoTime>{mono} : std::nullopt;
 }
 
 // ------------------------------------------------------------- AdaptiveSleeper
 
-void AdaptiveSleeper::configure(uint64_t spinUs) {
-    const uint64_t base = spinUs * kUs;
-    baseSpinNs_.store(base, std::memory_order_relaxed);
-    currentSpinNs_.store(base, std::memory_order_relaxed);
-    emaOvershootNs_.store(base > 0 ? std::min<uint64_t>(kSleeperDefaultOvershootNs, base) : 0,
-                          std::memory_order_relaxed);
+void AdaptiveSleeper::configure(Micros spin) {
+    const Nanos base = clampNonNeg(spin);
+    baseSpin_.store(base, std::memory_order_relaxed);
+    currentSpin_.store(base, std::memory_order_relaxed);
+    emaOvershoot_.store(base > Nanos::zero() ? std::min<Nanos>(kSleeperDefaultOvershoot, base)
+                                             : Nanos::zero(),
+                        std::memory_order_relaxed);
 }
 
-void AdaptiveSleeper::recordSleepOvershoot(uint64_t overshootNs) {
-    const uint64_t base = baseSpinNs_.load(std::memory_order_relaxed);
-    if (base == 0) return;
+void AdaptiveSleeper::recordSleepOvershoot(Nanos overshoot) {
+    const Nanos base = baseSpin_.load(std::memory_order_relaxed);
+    if (base <= Nanos::zero()) return;
     // Clamp extreme preemption spikes (e.g. debugger/suspend) so one stall does not pin spin high.
-    const uint64_t clamped = std::min<uint64_t>(overshootNs, kMaxAdaptiveSpinNs);
+    const Nanos clamped = std::min<Nanos>(clampNonNeg(overshoot), kMaxAdaptiveSpin);
 
-    uint64_t prevEma = emaOvershootNs_.load(std::memory_order_relaxed);
-    uint64_t nextEma = 0;
+    Nanos prevEma = emaOvershoot_.load(std::memory_order_relaxed);
+    Nanos nextEma{0};
     do {
         nextEma = emaUpdate(prevEma, clamped, 3);
-    } while (!emaOvershootNs_.compare_exchange_weak(prevEma, nextEma, std::memory_order_relaxed));
+    } while (!emaOvershoot_.compare_exchange_weak(prevEma, nextEma, std::memory_order_relaxed));
 
-    uint64_t cur = currentSpinNs_.load(std::memory_order_relaxed);
-    uint64_t nextCur = 0;
+    Nanos cur = currentSpin_.load(std::memory_order_relaxed);
+    Nanos nextCur{0};
     do {
         if (clamped > cur) {
-            nextCur = std::min<uint64_t>(kMaxAdaptiveSpinNs, clamped + kSleeperSpikePadNs);
+            nextCur = std::min<Nanos>(kMaxAdaptiveSpin, clamped + kSleeperSpikePad);
         } else {
-            const uint64_t floor = std::max(base, nextEma + kSleeperFloorPadNs);
+            const Nanos floor = std::max<Nanos>(base, nextEma + kSleeperFloorPad);
             nextCur = decayToward(cur, floor, 4);
         }
-    } while (!currentSpinNs_.compare_exchange_weak(cur, nextCur, std::memory_order_relaxed));
+    } while (!currentSpin_.compare_exchange_weak(cur, nextCur, std::memory_order_relaxed));
 }
 
-void AdaptiveSleeper::sleepUntil(uint64_t targetNs, const std::atomic<bool>* cancel) {
-    uint64_t now = monoNowNs();
-    if (now >= targetNs) return;
+void AdaptiveSleeper::sleepUntil(MonoTime target, const std::atomic<bool>* cancel) {
+    MonoTime now = MonoClock::now();
+    if (now >= target) return;
 
     setThreadMinTimerSlack();
 
-    const uint64_t spinNs = observedSpinNs();
+    const Nanos spin = observedSpin();
     const CpuWaitInfo& cpu = cpuWaitInfo();
     const bool canTsc = cpu.hasRdtscp && cpu.hasInvariantTsc;
 
-    while (now + spinNs < targetNs) {
+    while (now + spin < target) {
         if (cancel && cancel->load(std::memory_order_acquire)) return;
-        const uint64_t coarseDeadline = targetNs - spinNs;
-        const uint64_t sliceDeadline =
-            (coarseDeadline - now > kMaxSleepSliceNs) ? (now + kMaxSleepSliceNs) : coarseDeadline;
+        const MonoTime coarseDeadline = target - spin;
+        const MonoTime sliceDeadline =
+            (coarseDeadline - now > kMaxSleepSlice) ? (now + kMaxSleepSlice) : coarseDeadline;
+        const Secs sec = std::chrono::duration_cast<Secs>(sliceDeadline.time_since_epoch());
+        const Nanos rem = sliceDeadline.time_since_epoch() - sec;
         struct timespec ts{};
-        ts.tv_sec = static_cast<time_t>(sliceDeadline / kSec);
-        ts.tv_nsec = static_cast<long>(sliceDeadline % kSec);
+        ts.tv_sec = sec.count();
+        ts.tv_nsec = rem.count();
 
-        const uint64_t tBefore = now;
+        const MonoTime tBefore = now;
         const uint64_t tscBefore = canTsc ? readTscP() : 0;
         int rc = 0;
         do {
             if (cancel && cancel->load(std::memory_order_acquire)) return;
             rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
         } while (rc == EINTR);
-        now = monoNowNs();
-        if (canTsc && now > tBefore && (now - tBefore) >= 2 * kMs) {
+        now = MonoClock::now();
+        if (canTsc && (now - tBefore) >= kTscRefineMinElapsed) {
             const uint64_t tscAfter = readTscP();
             if (tscAfter > tscBefore) refineTscTicksPerNs(tscAfter - tscBefore, now - tBefore);
         }
         if (sliceDeadline == coarseDeadline) {
-            recordSleepOvershoot(subSat(now, coarseDeadline));
+            recordSleepOvershoot(clampNonNeg(now - coarseDeadline));
             break;
         }
     }
 
-    if (spinNs == 0) return;
+    if (spin <= Nanos::zero()) return;
 
-    // Hardware C0.1 timed wait tail (MWAITX / TPAUSE) until ~2 us before targetNs.
+    // Hardware C0.1 timed wait tail (MWAITX / TPAUSE) until ~2 us before target.
     if (canTsc && (cpu.hasMwaitx || cpu.hasTpause)) {
-        while (now + kCpuTimedWaitMinNs < targetNs) {
+        while (now + kCpuTimedWaitMin < target) {
             if (cancel && cancel->load(std::memory_order_acquire)) return;
-            cpuTimedWait(targetNs - now, readTscP(), cancel);
-            now = monoNowNs();
+            cpuTimedWait(target - now, readTscP(), cancel);
+            now = MonoClock::now();
         }
     }
 
     // Sub-microsecond finish using invariant RDTSCP, confirmed against CLOCK_MONOTONIC.
-    if (canTsc && now < targetNs) {
+    if (canTsc && now < target) {
         const uint64_t scale = tscScaleQ32();
         if (scale > 0) {
-            const uint64_t targetTsc = readTscP() + nsToTscTicks(targetNs - now, scale);
+            const uint64_t targetTsc = readTscP() + nsToTscTicks(target - now, scale);
             while (readTscP() < targetTsc) {
                 if (cancel && cancel->load(std::memory_order_acquire)) return;
                 cpuPause();
             }
-            now = monoNowNs();
+            now = MonoClock::now();
         }
     }
 
-    while (now < targetNs) {
+    while (now < target) {
         if (cancel && cancel->load(std::memory_order_acquire)) return;
         cpuPause();
-        now = monoNowNs();
+        now = MonoClock::now();
     }
 }
 

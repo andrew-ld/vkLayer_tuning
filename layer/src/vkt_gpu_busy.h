@@ -4,30 +4,31 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <vector>
 #include <vulkan/vulkan.h>
 
 #include "vkt_clock.h"
 #include "vkt_pacer.h"
-#include "vkt_util.h"
+#include "vkt_util_containers.h"
+#include "vkt_util_lock.h"
+#include "vkt_util_vk.h"
 
 namespace vktuning {
 
 struct DeviceState;
 
 struct GpuSubmitSample {
-    uint64_t beginMonoNs = 0;
-    uint64_t endMonoNs = 0;
-    uint64_t submitMonoNs = 0;
+    MonoTime beginMono{};
+    MonoTime endMono{};
+    MonoTime submitMono{};
     bool hasExternalWaits = false;
 };
 
 struct GpuBusyTelemetry {
-    double busyFraction = 0.0;     // exact interval-union active GPU ratio in [0, 1]
-    uint64_t frameActiveNs = 0;    // active GPU union time in the latest frame
-    uint64_t activeEnvelopeNs = 0; // fast-attack / smooth-decay P50 active GPU frame time
-    uint64_t queueDelayNs = 0;     // damped anti-ping-pong queuing delay (ns)
+    double busyFraction = 0.0; // exact interval-union active GPU ratio in [0, 1]
+    Nanos frameActive{0};      // active GPU union time in the latest frame
+    Nanos activeEnvelope{0};   // fast-attack / smooth-decay P50 active GPU frame time
+    Nanos queueDelay{0};       // damped anti-ping-pong queuing delay
     bool valid = false;
 };
 
@@ -42,34 +43,34 @@ public:
     GpuBusyAccumulator();
     void reset();
 
-    // Adds a harvested hardware [beginMonoNs, endMonoNs] execution interval.
+    // Adds a harvested hardware [beginMono, endMono] execution interval.
     void addSubmitSample(const GpuSubmitSample& s);
 
-    // Commits a completed frame boundary at frameGpuEndMonoNs (e.g. QUEUE_OPERATIONS_END).
+    // Commits a completed frame boundary at frameGpuEndMono (e.g. QUEUE_OPERATIONS_END).
     // Returns updated telemetry integrating over the completed multi-frame window.
-    GpuBusyTelemetry onFrameCompleted(uint64_t frameGpuEndMonoNs);
+    GpuBusyTelemetry onFrameCompleted(MonoTime frameGpuEndMono);
 
     // Pure interval-union length of intervals clipped to [winStart, winEnd].
-    uint64_t unionDurationInWindow(uint64_t winStart, uint64_t winEnd) const;
+    Nanos unionDurationInWindow(MonoTime winStart, MonoTime winEnd) const;
 
 private:
     struct Interval {
-        uint64_t beginNs = 0;
-        uint64_t endNs = 0;
-        uint64_t submitNs = 0;
-        uint64_t queueDelayNs = 0;
+        MonoTime begin{};
+        MonoTime end{};
+        MonoTime submit{};
+        Nanos queueDelay{0};
         bool hasQueueDelay = false;
     };
 
-    void updateDampedQueueDelay(uint64_t prevEnd, uint64_t frameEnd);
-    uint64_t selectBusyWindowStart(uint64_t prevEnd, uint64_t frameEnd) const;
+    void updateDampedQueueDelay(MonoTime prevEnd, MonoTime frameEnd);
+    MonoTime selectBusyWindowStart(MonoTime prevEnd, MonoTime frameEnd) const;
 
     RollingRing<Interval, kMaxIntervals> intervals_{};
     mutable std::vector<Interval> clipScratch_;
-    RollingRing<uint64_t, kFrameWindow> frameEnds_{};
-    uint64_t lastFrameEndNs_ = 0;
-    EnvelopeTracker<kBusyWindow> activeEnvelope_{};
-    int64_t dampedQueueDelayNs_ = 0;
+    RollingRing<MonoTime, kFrameWindow> frameEnds_{};
+    MonoTime lastFrameEnd_{};
+    EnvelopeTracker<kBusyWindow, Nanos> activeEnvelope_{};
+    Nanos dampedQueueDelay_{0};
     GpuBusyTelemetry lastTelemetry_{};
 };
 
@@ -94,19 +95,19 @@ public:
                activeVrrSwapchains_.load(std::memory_order_acquire) > 0;
     }
 
-    VkResult submitV1(DeviceState* ds, VkQueue queue, uint32_t queueFamily, uint32_t submitCount,
+    VkResult submitV1(DeviceState& ds, VkQueue queue, uint32_t queueFamily, uint32_t submitCount,
                       const VkSubmitInfo* pSubmits, VkFence fence,
                       const SafetySignal& safetySig = {});
 
-    VkResult submitV2(DeviceState* ds, VkQueue queue, uint32_t queueFamily, uint32_t submitCount,
+    VkResult submitV2(DeviceState& ds, VkQueue queue, uint32_t queueFamily, uint32_t submitCount,
                       const VkSubmitInfo2* pSubmits, VkFence fence, PFN_vkQueueSubmit2 fn,
                       const SafetySignal& safetySig = {});
 
     // Non-blocking userspace poll of all tracked queues via GetQueryPoolResults(WITH_AVAILABILITY).
-    void harvest(DeviceState* ds, const CalibratedClock& clock, std::vector<GpuSubmitSample>* out);
+    void harvest(DeviceState& ds, const CalibratedClock& clock, std::vector<GpuSubmitSample>& out);
 
     // Waits device idle (if any queues were instrumented) and destroys all Vulkan objects.
-    void destroy(DeviceState* ds);
+    void destroy(DeviceState& ds);
 
     uint64_t droppedSubmits() const { return droppedSubmits_.load(std::memory_order_relaxed); }
 
@@ -116,16 +117,18 @@ private:
     };
 
     QueueTsContext* findQueueCtx(VkQueue queue) const;
-    QueueTsContext* getOrCreateQueueCtx(DeviceState* ds, VkQueue queue, uint32_t queueFamily);
+    QueueTsContext* getOrCreateQueueCtx(DeviceState& ds, VkQueue queue, uint32_t queueFamily);
 
     std::atomic<bool> enabled_{false};
     std::atomic<uint32_t> activeVrrSwapchains_{0};
     std::atomic<uint64_t> droppedSubmits_{0};
 
-    HandleRegistry<QueueTsSlot, 16> queueReg_;
-    std::mutex mtx_;
-    bool destroyed_ = false;
-    std::vector<std::unique_ptr<QueueTsContext>> ownedCtxs_;
+    struct GpuTrackerLock {};
+
+    HandleRegistry<QueueKey, QueueTsSlot, 16> queueReg_;
+    TaggedMutex<GpuTrackerLock> mtx_;
+    bool destroyed_ VKT_GUARDED_BY(mtx_) = false;
+    std::vector<std::unique_ptr<QueueTsContext>> ownedCtxs_ VKT_GUARDED_BY(mtx_);
 };
 
 } // namespace vktuning

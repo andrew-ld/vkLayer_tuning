@@ -1,7 +1,9 @@
 // vkt_pacer.h -- closed-loop dynamic VRR hardware frame pacer and auto JIT latency orchestrator.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <vulkan/vulkan.h>
 
 #include "vkt_config.h"
@@ -11,51 +13,38 @@
 #include "vkt_jit_ctrl.h"
 #include "vkt_rate_ctrl.h"
 #include "vkt_util.h"
+#include "vkt_util_containers.h"
 #include "vkt_wait.h"
 
 namespace vktuning {
 
-struct PacerConfig {
-    double minVrrHz = 0.0; // 0 = auto-detected from DRM/EDID
-    uint64_t spinUs = kDefaultPaceSpinUs;
-    uint64_t headroomUs = 0; // 0 = adaptive
-
-    static PacerConfig fromConfig(const Config& c) {
-        PacerConfig p;
-        p.minVrrHz = c.paceMinVrrHz;
-        p.spinUs = c.paceSpinUs;
-        p.headroomUs = c.paceHeadroomUs;
-        return p;
-    }
-};
-
 // Telemetry snapshot produced by GpuBusyAccumulator (defined in vkt_gpu_busy.h) and
 // consumed by PacerCore's dynamic VRR period controller.
 struct DynamicGpuMetrics {
-    double busyFraction = 0.0;     // interval-union GPU busy ratio in [0, 1]
-    uint64_t frameActiveNs = 0;    // active GPU union duration in the latest frame
-    uint64_t activeEnvelopeNs = 0; // fast-attack / slow-decay P65 active GPU frame time
-    uint64_t queueDelayNs = 0;     // damped anti-ping-pong queuing delay (ns)
+    double busyFraction = 0.0; // interval-union GPU busy ratio in [0, 1]
+    Nanos frameActive{0};      // active GPU union duration in the latest frame
+    Nanos activeEnvelope{0};   // fast-attack / slow-decay P65 active GPU frame time
+    Nanos queueDelay{0};       // damped anti-ping-pong queuing delay
     bool valid = false;
 };
 
 struct ScheduleDecision {
     bool useTargetTime = false;
-    uint64_t logicalTargetNs = 0; // desired hardware IMAGE_FIRST_PIXEL_OUT timestamp
-    uint64_t targetTimeNs = 0;    // VkPresentTimingInfoEXT::targetTime (logicalTarget + bias)
-    int64_t biasUsedNs = 0;
+    MonoTime logicalTarget{}; // desired hardware IMAGE_FIRST_PIXEL_OUT timestamp
+    MonoTime targetTime{};    // VkPresentTimingInfoEXT::targetTime (logicalTarget + bias)
+    Nanos biasUsed{0};
 };
 
 struct FrameRecord {
     uint64_t driverPresentId = 0;
     uint64_t appPresentId = 0;
-    uint64_t wakeNs = 0;
-    uint64_t submitNs = 0;
-    uint64_t logicalTargetNs = 0;
+    MonoTime wake{};
+    MonoTime submit{};
+    MonoTime logicalTarget{};
     uint64_t appTargetTime = 0;
-    uint64_t jitSleptNs = 0;
-    uint64_t targetPeriodNs = 0;
-    int64_t biasUsedNs = 0;
+    Nanos jitSlept{0};
+    Nanos targetPeriod{0};
+    Nanos biasUsed{0};
     VkPresentStageFlagsEXT appRequestedStages = 0;
     bool useTargetTime = false;
     bool reanchoredLate = false;
@@ -71,21 +60,20 @@ struct PacerStatsSnapshot {
     double gpuBusyPct = 0.0; // interval-union hardware GPU utilization (%)
     double minVrrHz = 0.0;
     double maxVrrHz = 0.0;
-    uint64_t ftAvgNs = 0;
-    uint64_t ftP99Ns = 0;
-    uint64_t ftMaxNs = 0;
-    uint64_t ftJitterNs = 0; // mean absolute deviation of scanout intervals
-    uint64_t gpuWorkAvgNs = 0;
-    uint64_t gpuActiveAvgNs = 0;
-    uint64_t gpuQueueDelayNs = 0;
-    uint64_t workEnvelopeNs = 0;
-    uint64_t compositorHeadroomNs = 0;
-    int64_t scanErrAvgNs = 0;
-    int64_t compositorBiasNs =
-        0; // closed-loop wp_commit_timing_v1 offset for compositor commit thread
-    uint64_t jitDelayAvgNs = 0;
-    uint64_t spinTailNs = 0;
-    uint64_t refreshDurationNs = 0;
+    Nanos ftAvg{0};
+    Nanos ftP99{0};
+    Nanos ftMax{0};
+    Nanos ftJitter{0}; // mean absolute deviation of scanout intervals
+    Nanos gpuWorkAvg{0};
+    Nanos gpuActiveAvg{0};
+    Nanos gpuQueueDelay{0};
+    Nanos workEnvelope{0};
+    Nanos compositorHeadroom{0};
+    Nanos scanErrAvg{0};
+    Nanos compositorBias{0}; // closed-loop wp_commit_timing_v1 offset for compositor commit thread
+    Nanos jitDelayAvg{0};
+    Nanos spinTail{0};
+    Nanos refreshDuration{0};
     uint32_t pipelineDepth = 1;
     bool vrrActive = false;
     bool btrActive = false;
@@ -106,11 +94,11 @@ public:
     void reset();
 
     void setDisplayVrrInfo(const DisplayVrrInfo& info);
-    void setDisplayTiming(uint64_t refreshDurationNs, uint64_t refreshIntervalNs);
+    void setDisplayTiming(Nanos refreshDuration, uint64_t refreshIntervalRaw);
     void setVrrActive(bool enabled);
 
     // Schedules a VRR FIFO present using VK_EXT_present_timing (wp_commit_timing_v1).
-    ScheduleDecision schedulePresent(uint64_t nowNs, uint64_t driverId, uint64_t appId,
+    ScheduleDecision schedulePresent(MonoTime now, uint64_t driverId, uint64_t appId,
                                      VkPresentStageFlagsEXT appStages, uint64_t appTargetTime);
 
     // Reverts the latest recorded frame if vkQueuePresentKHR failed.
@@ -120,76 +108,83 @@ public:
 
     // Feeds hardware IMAGE_FIRST_PIXEL_OUT, calibrated QUEUE_OPERATIONS_END, and
     // optional hardware GPU timestamp interval-union telemetry.
-    void onPresentationFeedback(uint64_t driverId, uint64_t scanoutNs, uint64_t gpuDoneMonoNs,
-                                uint64_t refreshDurationNs, uint64_t refreshIntervalNs,
-                                const DynamicGpuMetrics* gpuMetrics = nullptr);
+    void onPresentationFeedback(uint64_t driverId, MonoTime scanout,
+                                std::optional<MonoTime> gpuDoneMono, Nanos refreshDuration,
+                                uint64_t refreshIntervalRaw,
+                                std::optional<DynamicGpuMetrics> gpuMetrics = std::nullopt);
 
-    // Computes optimal auto JIT wake timestamp inside vkWaitForPresent2KHR (0 = do not sleep).
-    uint64_t computeJitWakeTime(uint64_t waitedDriverId, uint64_t nowNs, uint64_t timeoutNs,
-                                uint64_t callStartNs) const;
+    // Computes optimal auto JIT wake timestamp inside vkWaitForPresent2KHR (nullopt = do not
+    // sleep).
+    std::optional<MonoTime> computeJitWakeTime(uint64_t waitedDriverId, MonoTime now,
+                                               std::optional<Nanos> timeout,
+                                               MonoTime callStart) const;
 
     // Records actual sleep duration and frame-start timestamp after JIT wake.
-    void onFrameWake(uint64_t waitedDriverId, uint64_t nowNs, uint64_t sleptNs);
+    void onFrameWake(uint64_t waitedDriverId, MonoTime now, Nanos slept);
 
-    void setSpinTailObservedNs(uint64_t spinNs) { observedSpinTailNs_ = spinNs; }
+    void setSpinTailObserved(Nanos spin) { observedSpinTail_ = spin; }
 
-    PacerStatsSnapshot snapshot() const;
+    [[nodiscard]] PacerStatsSnapshot snapshot() const;
 
-    uint64_t periodFloorNs() const { return periodCtrl_.periodFloorNs(); }
-    double currentTargetFps() const { return periodCtrl_.currentTargetFps(); }
-    bool isVrrActive() const { return vrrActive_; }
-    bool isBtrZone() const { return periodCtrl_.inBtrZone(); }
-    int64_t compositorBiasNs() const { return jitCtrl_.compositorBiasNs(); }
-    uint64_t workEnvelopeNs() const { return jitCtrl_.workEnvelopeNs(); }
-    uint64_t compositorHeadroomNs() const { return jitCtrl_.effectiveHeadroomNs(); }
-    uint64_t jitOffsetNs() const { return jitCtrl_.wakeOffsetNs(); }
-    uint32_t pipelineDepth() const { return effectivePipelineDepth(); }
+    [[nodiscard]] Nanos periodFloor() const { return periodCtrl_.periodFloor(); }
+    [[nodiscard]] double currentTargetFps() const { return periodCtrl_.currentTargetFps(); }
+    [[nodiscard]] bool isVrrActive() const { return vrrActive_; }
+    [[nodiscard]] bool isBtrZone() const { return periodCtrl_.inBtrZone(); }
+    [[nodiscard]] Nanos compositorBias() const { return jitCtrl_.compositorBias(); }
+    [[nodiscard]] Nanos workEnvelope() const { return jitCtrl_.workEnvelope(); }
+    [[nodiscard]] Nanos compositorHeadroom() const { return jitCtrl_.effectiveHeadroom(); }
+    [[nodiscard]] Nanos jitOffset() const { return jitCtrl_.wakeOffset(); }
+    [[nodiscard]] uint32_t pipelineDepth() const { return effectivePipelineDepth(); }
 
 private:
     struct WakeEvent {
         uint64_t waitedDriverId = 0;
-        uint64_t wakeNs = 0;
-        uint64_t sleptNs = 0;
+        MonoTime wake{};
+        Nanos slept{0};
     };
 
-    uint64_t computeCeilingPeriodNs() const;
-    void popValidWakeEvent(uint64_t nowNs, uint64_t driverId, uint64_t* outWakeNs,
-                           uint64_t* outSleptNs);
-    bool evaluateScanoutMiss(uint64_t driverId, const FrameRecord& rec, uint64_t scanoutNs,
-                             int64_t* outScanErrNs);
-    void recordScanoutInterval(uint64_t dtNs, int64_t scanErrNs);
-    uint32_t effectivePipelineDepth() const;
+    struct ScanoutMissEval {
+        bool missed = false;
+        Nanos scanErr{0};
+    };
+
+    [[nodiscard]] Nanos computeCeilingPeriod() const;
+    [[nodiscard]] WakeEvent popValidWakeEvent(MonoTime now, uint64_t driverId);
+    [[nodiscard]] ScanoutMissEval evaluateScanoutMiss(uint64_t driverId, const FrameRecord& rec,
+                                                      MonoTime scanout);
+    void recordScanoutInterval(Nanos dt, Nanos scanErr);
+    [[nodiscard]] uint32_t effectivePipelineDepth() const;
 
     PacerConfig cfg_{};
     DisplayVrrInfo vrrInfo_{};
 
     // Composed mathematical subsystems.
-    PhaseGrid grid_{};
-    PeriodController periodCtrl_{};
-    JitLatencyController jitCtrl_{};
+    PhaseGrid<MonoTime, Nanos, NanosF> grid_{};
+    PeriodController periodCtrl_;
+    JitLatencyController jitCtrl_;
 
     // Display timing & VRR state.
-    uint64_t refreshDurationNs_ = 0;
-    uint64_t steadyAbsErrEmaNs_ = 0;
+    Nanos refreshDuration_{0};
+    Nanos steadyAbsErrEma_{0};
     bool vrrActive_ = true;
 
     // Present/wait FIFO correlation & pipeline depth.
-    uint64_t lastScanoutNs_ = 0;
+    MonoTime lastScanout_{};
     uint64_t lastScheduledId_ = 0;
     uint64_t lastCompletedId_ = 0;
     uint64_t lastEnqueuedWakeId_ = 0;
-    WakeEvent wakeQueue_[kWakeQueueSize]{};
+    std::array<WakeEvent, kWakeQueueSize> wakeQueue_{};
     uint32_t wakeHead_ = 0;
     uint32_t wakeCount_ = 0;
     RollingRing<uint8_t, kDepthWindow> depthSamples_{};
 
     // Rolling frametime & feedback statistics.
-    FrameRecord frames_[kFrameRingSize]{};
-    RollingRing<uint64_t, kStatWindow> ftSamples_{};
-    int64_t scanErrEmaNs_ = 0;
+    std::array<FrameRecord, kFrameRingSize> frames_{};
+    RollingRing<Nanos, kStatWindow> ftSamples_{};
+    Nanos scanErrEma_{0};
     bool hasScanErrEma_ = false;
-    uint64_t jitDelayEmaNs_ = 0;
-    uint64_t observedSpinTailNs_ = kDefaultPaceSpinUs * kUs;
+    Nanos jitDelayEma_{0};
+    Nanos observedSpinTail_{kDefaultPaceSpin};
 
     uint64_t pacedFrames_ = 0;
     uint64_t feedbackFrames_ = 0;
