@@ -17,7 +17,8 @@ void markSparseLocked(DeviceState& ds, LockProof<MemoryLock> memProof, VkDeviceM
     VKT_REQUIRES(ds.mem.mtx);
 
 // True when `memory` was allocated with custom VkAllocationCallbacks.
-[[nodiscard]] bool isCustomAllocMemory(DeviceState& ds, VkDeviceMemory memory);
+[[nodiscard]] bool isCustomAllocMemory(DeviceState& ds, VkDeviceMemory memory)
+    VKT_EXCLUDES(ds.mem.mtx);
 
 // Binding state of one resource, created on first use.
 [[nodiscard]] Tracker* bufferTracker(DeviceState& ds, LockProof<DeviceLock> devProof,

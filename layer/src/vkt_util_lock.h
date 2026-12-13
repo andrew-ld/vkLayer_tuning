@@ -28,6 +28,9 @@
 #define VKT_ACQUIRE(...) VKT_TSA(acquire_capability(__VA_ARGS__))
 #define VKT_ACQUIRE_SHARED(...) VKT_TSA(acquire_shared_capability(__VA_ARGS__))
 #define VKT_RELEASE(...) VKT_TSA(release_capability(__VA_ARGS__))
+#define VKT_EXCLUDES(...) VKT_TSA(locks_excluded(__VA_ARGS__))
+#define VKT_ACQUIRED_BEFORE(...) VKT_TSA(acquired_before(__VA_ARGS__))
+#define VKT_ACQUIRED_AFTER(...) VKT_TSA(acquired_after(__VA_ARGS__))
 
 namespace vktuning {
 

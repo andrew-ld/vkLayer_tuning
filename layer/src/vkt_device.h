@@ -406,7 +406,7 @@ struct DeviceState : public MemRefSink {
 
     SafetyClock clock;
     // Device-wide coordination lock (level 1 in lock hierarchy above).
-    alignas(64) TaggedMutex<DeviceLock> mtx;
+    alignas(64) TaggedMutex<DeviceLock> mtx VKT_ACQUIRED_BEFORE(sparse.trackerMtx, mem.mtx);
 
     // Presents seen, one per frame; drives the periodic statistics line.
     std::atomic<uint64_t> frames{0};
@@ -420,9 +420,9 @@ struct DeviceState : public MemRefSink {
     PacerDeviceState pacer;
     std::unique_ptr<HudDeviceState> hud;
 
-    void attachMemory(MemoryKey key) override;
-    void detachMemory(MemoryKey key) override;
-    void markUncacheable(MemoryKey key) override;
+    void attachMemory(MemoryKey key) override VKT_EXCLUDES(mem.mtx);
+    void detachMemory(MemoryKey key) override VKT_EXCLUDES(mem.mtx);
+    void markUncacheable(MemoryKey key) override VKT_EXCLUDES(mem.mtx);
 
     [[nodiscard]] vk::Device vkDevice() const noexcept { return vk::Device{device}; }
 };
@@ -431,28 +431,38 @@ using DevicePtr = std::unique_ptr<DeviceState>;
 
 [[nodiscard]] DevicePtr deviceCreate(DeviceInit init, const VkDeviceCreateInfo* ci);
 void deviceReport(DeviceState& ds);
-void deviceWaitIdle(DeviceState& ds);
-void deviceQueueWaitIdle(DeviceState& ds, ClockSlot clockSlot);
+void deviceWaitIdle(DeviceState& ds) VKT_EXCLUDES(ds.mtx, ds.mem.mtx);
+void deviceQueueWaitIdle(DeviceState& ds, ClockSlot clockSlot) VKT_EXCLUDES(ds.mtx, ds.mem.mtx);
 
 VkResult dAllocateMemory(DeviceState& ds, const VkMemoryAllocateInfo* info,
-                         const VkAllocationCallbacks* alloc, VkDeviceMemory* out);
-void dFreeMemory(DeviceState& ds, VkDeviceMemory memory, const VkAllocationCallbacks* alloc);
+                         const VkAllocationCallbacks* alloc, VkDeviceMemory* out)
+    VKT_EXCLUDES(ds.mtx, ds.mem.mtx);
+void dFreeMemory(DeviceState& ds, VkDeviceMemory memory, const VkAllocationCallbacks* alloc)
+    VKT_EXCLUDES(ds.mtx, ds.mem.mtx);
 VkResult dMapMemory(DeviceState& ds, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
-                    VkMemoryMapFlags flags, void** ppData);
-void dUnmapMemory(DeviceState& ds, VkDeviceMemory memory);
+                    VkMemoryMapFlags flags, void** ppData) VKT_EXCLUDES(ds.mem.mtx);
+void dUnmapMemory(DeviceState& ds, VkDeviceMemory memory) VKT_EXCLUDES(ds.mem.mtx);
 VkResult dMapMemory2(DeviceState& ds, const VkMemoryMapInfoKHR* info, void** ppData,
-                     ExtPreference pref);
-VkResult dUnmapMemory2(DeviceState& ds, const VkMemoryUnmapInfoKHR* info, ExtPreference pref);
-void dSetDeviceMemoryPriorityEXT(DeviceState& ds, VkDeviceMemory memory, float priority);
+                     ExtPreference pref) VKT_EXCLUDES(ds.mem.mtx);
+VkResult dUnmapMemory2(DeviceState& ds, const VkMemoryUnmapInfoKHR* info, ExtPreference pref)
+    VKT_EXCLUDES(ds.mem.mtx);
+void dSetDeviceMemoryPriorityEXT(DeviceState& ds, VkDeviceMemory memory, float priority)
+    VKT_EXCLUDES(ds.mem.mtx);
 VkResult dCreateImage(DeviceState& ds, const VkImageCreateInfo* ci,
-                      const VkAllocationCallbacks* alloc, VkImage* out);
-void dDestroyImage(DeviceState& ds, VkImage image, const VkAllocationCallbacks* alloc);
+                      const VkAllocationCallbacks* alloc, VkImage* out)
+    VKT_EXCLUDES(ds.mtx, ds.sparse.trackerMtx);
+void dDestroyImage(DeviceState& ds, VkImage image, const VkAllocationCallbacks* alloc)
+    VKT_EXCLUDES(ds.mtx, ds.sparse.trackerMtx);
 VkResult dCreateBuffer(DeviceState& ds, const VkBufferCreateInfo* ci,
-                       const VkAllocationCallbacks* alloc, VkBuffer* out);
-void dDestroyBuffer(DeviceState& ds, VkBuffer buffer, const VkAllocationCallbacks* alloc);
+                       const VkAllocationCallbacks* alloc, VkBuffer* out)
+    VKT_EXCLUDES(ds.mtx, ds.sparse.trackerMtx);
+void dDestroyBuffer(DeviceState& ds, VkBuffer buffer, const VkAllocationCallbacks* alloc)
+    VKT_EXCLUDES(ds.mtx, ds.sparse.trackerMtx);
 VkResult dQueueBindSparse(DeviceState& ds, VkQueue queue, ClockSlot clockSlot,
-                          uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence);
+                          uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence)
+    VKT_EXCLUDES(ds.mtx, ds.sparse.trackerMtx, ds.mem.mtx);
 // Submits the retained unbinds the budget can no longer hold, on `queue`.
-void releaseRetained(DeviceState& ds, VkQueue queue, ClockSlot clockSlot);
+void releaseRetained(DeviceState& ds, VkQueue queue, ClockSlot clockSlot)
+    VKT_EXCLUDES(ds.mtx, ds.sparse.trackerMtx, ds.mem.mtx);
 
 } // namespace vktuning

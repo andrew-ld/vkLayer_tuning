@@ -122,6 +122,15 @@ public:
     VkDeviceSize retainedBytes = 0;
     MemRefSink* sink = nullptr;
 
+    // In-flight releaseRetained state (guarded by mtx) closing cross-queue bind/release races.
+    uint32_t releaseSubmitting VKT_GUARDED_BY(mtx) = 0;
+    uint32_t releasePending VKT_GUARDED_BY(mtx) = 0;
+    std::optional<ClockSlot> releasePendingQueue VKT_GUARDED_BY(mtx);
+
+    [[nodiscard]] bool needsReleaseWait(ClockSlot clockSlot) const VKT_REQUIRES(mtx) {
+        return releaseSubmitting > 0 || (releasePending > 0 && releasePendingQueue != clockSlot);
+    }
+
     void setSink(MemRefSink* s) { sink = s; }
     // Live pages bound to one memory, for tests and assertions.
     uint32_t pagesFor(MemoryKey key) const;

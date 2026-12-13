@@ -1,7 +1,10 @@
-// vkt_device_patch.h -- VkDeviceCreateInfo extension and feature negotiation with RAII restore.
+// vkt_device_patch.h -- VkDeviceCreateInfo extension and feature negotiation via owned pNext clone.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -28,7 +31,7 @@ public:
     DeviceCreatePatch() = default;
     DeviceCreatePatch(const DeviceCreatePatch&) = delete;
     DeviceCreatePatch& operator=(const DeviceCreatePatch&) = delete;
-    ~DeviceCreatePatch();
+    ~DeviceCreatePatch() = default;
 
     [[nodiscard]] const VkDeviceCreateInfo* prepare(LayerInstance& li, VkPhysicalDevice phys,
                                                     uint32_t physApiVersion,
@@ -36,19 +39,22 @@ public:
                                                     const Config& devCfg, bool hasSwapchainExt);
 
 private:
-    struct PatchedBool {
-        VkBool32* ptr = nullptr;
-        VkBool32 orig = VK_FALSE;
-    };
-
     void ensureExt(const char* extName);
     bool hasDeviceExt(LayerInstance& li, VkPhysicalDevice phys, const char* name);
     bool hasAppOrDeviceExt(LayerInstance& li, VkPhysicalDevice phys,
                            const VkDeviceCreateInfo* origCi, const char* name);
-    bool enableOnAppStruct(const VkBool32* field, bool supported);
+
+    [[nodiscard]] void* clonePNextUpToRaw(const void* origNode, size_t targetSize);
+
+    template <VkStruct NodeT> [[nodiscard]] NodeT* clonePNextUpTo(const NodeT* origNode) {
+        return static_cast<NodeT*>(clonePNextUpToRaw(origNode, sizeof(NodeT)));
+    }
+
+    template <VkStruct NodeT>
+    bool enableOnAppStruct(const NodeT* appStruct, VkBool32 NodeT::* member, bool supported);
 
     template <VkStruct FeatT> void prependFeature(FeatT& feat) {
-        prependPNext(modifiedCi_.pNext, feat);
+        prepended_.push_back(reinterpret_cast<VkBaseOutStructure*>(&feat));
         modified_ = true;
     }
 
@@ -82,6 +88,13 @@ private:
     bool availExtsLoaded_ = false;
     bool modified_ = false;
 
+    const void* basePNext_ = nullptr;
+    const VkBaseInStructure* clonedTailOrig_ = nullptr;
+    VkBaseOutStructure* lastClonedNode_ = nullptr;
+    std::vector<std::unique_ptr<std::max_align_t[]>> pnextStorage_;
+    std::unordered_map<const void*, void*> clonedByOrig_;
+    std::vector<VkBaseOutStructure*> prepended_;
+
     VkPhysicalDevicePresentId2FeaturesKHR injectId2_{};
     VkPhysicalDevicePresentWait2FeaturesKHR injectWait2_{};
     VkPhysicalDevicePresentTimingFeaturesEXT injectTiming_{};
@@ -91,7 +104,6 @@ private:
     VkPhysicalDeviceDynamicRenderingFeatures injectDynRender_{};
     VkPhysicalDeviceHostImageCopyFeatures injectHostImageCopy_{};
     VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT injectPageable_{};
-    std::vector<PatchedBool> patchedBools_;
 };
 
 } // namespace vktuning

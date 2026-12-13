@@ -17,14 +17,10 @@
 
 #include "vkt_constants.h"
 #include "vkt_util_lock.h"
+#include "vkt_util_vk.h"
 #include "vkt_vk_raii.h"
 
 namespace vktuning {
-
-struct ClockSlot {
-    uint32_t value = 0;
-    constexpr bool operator==(const ClockSlot&) const = default;
-};
 
 struct DriverFns;
 
@@ -69,21 +65,22 @@ struct alignas(64) QueueProbe {
 class SafetyClock {
 public:
     void init(const DriverFns* drv, VkDevice device);
-    void destroy();
+    void destroy() VKT_EXCLUDES(queuesMtx_);
 
-    [[nodiscard]] ClockSlot slot(VkQueue queue, QueueKind kind);
+    [[nodiscard]] ClockSlot slot(VkQueue queue, QueueKind kind) VKT_EXCLUDES(queuesMtx_);
     // Reserve a monotonic index and obtain the lane's timeline semaphore before
     // calling into the driver so concurrent release/free paths cannot race ahead
     // of an in-progress submit.  Returns {} when inactive.
     [[nodiscard]] SafetySignal beginSubmit(ClockSlot qi, bool sparseActive,
-                                           SubmitLane lane = SubmitLane::Command);
+                                           SubmitLane lane = SubmitLane::Command)
+        VKT_EXCLUDES(queuesMtx_);
     void endSubmit(ClockSlot qi, uint64_t submitIndex, bool succeeded,
-                   SubmitLane lane = SubmitLane::Command);
-    void poll();
+                   SubmitLane lane = SubmitLane::Command) VKT_EXCLUDES(queuesMtx_);
+    void poll() VKT_EXCLUDES(queuesMtx_);
     // Exclusive bound: work stamped strictly below it has completed.
-    [[nodiscard]] uint64_t safeBound();
-    void allIdle();
-    void queueIdle(ClockSlot qi);
+    [[nodiscard]] uint64_t safeBound() VKT_EXCLUDES(queuesMtx_);
+    void allIdle() VKT_EXCLUDES(queuesMtx_);
+    void queueIdle(ClockSlot qi) VKT_EXCLUDES(queuesMtx_);
     [[nodiscard]] uint64_t index() const { return index_.load(std::memory_order_relaxed); }
 
 private:
@@ -96,8 +93,10 @@ private:
     void pollLaneLocked(QueueLane& lane);
     void idleLaneLocked(QueueLane& lane);
 
-    template <std::invocable<QueueProbeData&> Fn> bool withProbe(ClockSlot qi, Fn&& fn);
-    template <std::predicate<QueueProbeData&> Fn> bool forEachProbe(Fn&& fn);
+    template <std::invocable<QueueProbeData&> Fn>
+    bool withProbe(ClockSlot qi, Fn&& fn) VKT_EXCLUDES(queuesMtx_);
+    template <std::predicate<QueueProbeData&> Fn>
+    bool forEachProbe(Fn&& fn) VKT_EXCLUDES(queuesMtx_);
 
     vk::Device device_;
     VkLayerDispatch vkDisp_{};

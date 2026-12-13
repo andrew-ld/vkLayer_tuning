@@ -49,6 +49,11 @@ using DeviceKey = HandleKey<VkDevice>;
 using PhysDeviceKey = HandleKey<VkPhysicalDevice>;
 using QueueKey = HandleKey<VkQueue>;
 
+struct ClockSlot {
+    uint32_t value = 0;
+    constexpr bool operator==(const ClockSlot&) const = default;
+};
+
 template <VkHandle T> [[nodiscard]] inline HandleKey<T> keyOf(T handle) noexcept {
     if constexpr (std::is_pointer_v<T>)
         return HandleKey<T>{reinterpret_cast<uintptr_t>(handle)};

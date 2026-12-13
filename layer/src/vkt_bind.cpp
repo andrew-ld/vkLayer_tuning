@@ -467,8 +467,9 @@ void pinMemoryForRelease(DeviceState& ds, ReleaseScratch& out, VkDeviceMemory me
     }
 }
 
-void noteReleaseResource(ReleaseScratch& out, const Tracker& t) {
-    if (out.seenTrackers.insert(t.id)) out.trackerIds.push_back(t.id);
+bool noteReleaseResource(ReleaseScratch& out, const Tracker& t) {
+    const bool first = out.seenTrackers.insert(t.id);
+    if (first) out.trackerIds.push_back(t.id);
     if (t.isImage) {
         const ImageKey k = keyOf(t.image);
         if (out.seenImgs.insert(k)) out.imageKeys.push_back(k);
@@ -476,6 +477,7 @@ void noteReleaseResource(ReleaseScratch& out, const Tracker& t) {
         const BufferKey k = keyOf(t.buffer);
         if (out.seenBufs.insert(k)) out.bufferKeys.push_back(k);
     }
+    return first;
 }
 
 bool releaseBufferRangeLocked(DeviceState& ds, Tracker& t, LockProof<TrackerLock>,
@@ -597,7 +599,7 @@ ReleaseTotals releaseRetainedLocked(DeviceState& ds, LockProof<DeviceLock> devPr
             const bool complete =
                 t->isImage ? releaseImageRangeLocked(ds, *t, tlk.proof(), r, out, totals.tiles)
                            : releaseBufferRangeLocked(ds, *t, tlk.proof(), r, out, totals.tiles);
-            if (totals.tiles > tilesBefore) noteReleaseResource(out, *t);
+            if (totals.tiles > tilesBefore && noteReleaseResource(out, *t)) t->releaseSubmitting++;
             const VkDeviceSize released = subSat(beforeRetained, t->retainedBytes);
             totals.bytes += released;
             ds.sparse.retainedBytes = subSat(ds.sparse.retainedBytes, released);
@@ -717,6 +719,58 @@ bool collectCrossQueueWaitFencesLocked(DeviceState& ds, LockProof<DeviceLock> de
     return !waitFences.empty() && ds.vkDisp.vkWaitForFences != nullptr;
 }
 
+bool trackerBusyLocked(const DeviceState& ds, LockProof<DeviceLock>, const Tracker& t)
+    VKT_REQUIRES(ds.mtx) {
+    return t.isImage ? ds.sparse.releaseBusyImages.count(keyOf(t.image)) != 0
+                     : ds.sparse.releaseBusyBuffers.count(keyOf(t.buffer)) != 0;
+}
+
+bool waitForTrackerRelease(DeviceState& ds, ClockSlot clockSlot, Tracker& t)
+    VKT_EXCLUDES(ds.mtx, t.mtx) {
+    std::vector<vk::Fence> waitFences;
+    TaggedLock lk(ds.mtx);
+    while (true) {
+        if (ds.sparse.activeReleaseSubmits > 0 && trackerBusyLocked(ds, lk.proof(), t)) {
+            lk.wait(ds.sparse.releaseCv);
+            continue;
+        }
+        sweepPendingReleasesLocked(ds, lk.proof());
+        waitFences.clear();
+        for (const PendingRelease& pr : ds.sparse.pendingReleases) {
+            if (pr.fenceSignaled || pr.queueSlot == clockSlot || !pr.fence) continue;
+            if (std::ranges::contains(pr.trackerIds, t.id)) waitFences.push_back(*pr.fence);
+        }
+        if (waitFences.empty()) {
+            // No active submit and no cross-queue pending release touches `t`; any remaining
+            // pending release on `t` belongs solely to `clockSlot`.
+            TaggedLock tlk(t.mtx, lk.proof());
+            if (t.releaseSubmitting == 0 && t.releasePending > 0) t.releasePendingQueue = clockSlot;
+            return true;
+        }
+        if (!ds.vkDisp.vkWaitForFences) return false;
+        ds.stats.sparseRelWaits.fetch_add(1, std::memory_order_relaxed);
+        lk.unlock();
+        const vk::Result wr =
+            ds.vkDevice().waitForFences(waitFences, vk::True, UINT64_MAX, ds.vkDisp);
+        lk.lock();
+        sweepPendingReleasesLocked(ds, lk.proof());
+        if (wr != vk::Result::eSuccess) return false;
+    }
+}
+
+template <std::invocable<LockProof<TrackerLock>> Fn>
+void withTrackerForBind(DeviceState& ds, ClockSlot clockSlot, Tracker& t, Fn&& fn)
+    VKT_EXCLUDES(ds.mtx, t.mtx) {
+    TaggedLock resourceLock(t.mtx);
+    while (t.needsReleaseWait(clockSlot)) {
+        resourceLock.unlock();
+        const bool ok = waitForTrackerRelease(ds, clockSlot, t);
+        resourceLock.lock();
+        if (!ok) break;
+    }
+    fn(resourceLock.proof());
+}
+
 // filtering
 //
 // The rebuilt batch points into scratch vectors reserved for the full bind count
@@ -728,8 +782,8 @@ struct FilterCounts {
     bool infoMerged = false;
 };
 
-FilterCounts filterBufferBinds(DeviceState& ds, const VkBindSparseInfo& in, VkBindSparseInfo& out,
-                               Scratch& s, size_t trackerBase) {
+FilterCounts filterBufferBinds(DeviceState& ds, ClockSlot clockSlot, const VkBindSparseInfo& in,
+                               VkBindSparseInfo& out, Scratch& s, size_t trackerBase) {
     FilterCounts res;
     if (in.bufferBindCount == 0) return res;
     const auto infoStart = static_cast<uint32_t>(s.bufferInfos.size());
@@ -762,12 +816,13 @@ FilterCounts filterBufferBinds(DeviceState& ds, const VkBindSparseInfo& in, VkBi
             }
         };
         if (t) {
-            TaggedLock resourceLock(t->mtx);
-            const VkDeviceSize beforeRetained = t->retainedBytes;
-            recordTouched(s, t->id, beforeRetained);
-            filterLoop(t);
-            pruneCancelledRetains(*t, resourceLock.proof(), s.retains, retainStart);
-            s.retainedDelta += retainedDiff(t->retainedBytes, beforeRetained);
+            withTrackerForBind(ds, clockSlot, *t, [&](LockProof<TrackerLock> tProof) {
+                const VkDeviceSize beforeRetained = t->retainedBytes;
+                recordTouched(s, t->id, beforeRetained);
+                filterLoop(t);
+                pruneCancelledRetains(*t, tProof, s.retains, retainStart);
+                s.retainedDelta += retainedDiff(t->retainedBytes, beforeRetained);
+            });
         } else {
             filterLoop(nullptr);
         }
@@ -790,8 +845,8 @@ FilterCounts filterBufferBinds(DeviceState& ds, const VkBindSparseInfo& in, VkBi
     return res;
 }
 
-FilterCounts filterImageBinds(DeviceState& ds, const VkBindSparseInfo& in, VkBindSparseInfo& out,
-                              Scratch& s, size_t trackerBase) {
+FilterCounts filterImageBinds(DeviceState& ds, ClockSlot clockSlot, const VkBindSparseInfo& in,
+                              VkBindSparseInfo& out, Scratch& s, size_t trackerBase) {
     FilterCounts res;
     if (in.imageBindCount == 0) return res;
     const auto infoStart = static_cast<uint32_t>(s.imageInfos.size());
@@ -841,12 +896,13 @@ FilterCounts filterImageBinds(DeviceState& ds, const VkBindSparseInfo& in, VkBin
             }
         };
         if (t) {
-            TaggedLock resourceLock(t->mtx);
-            const VkDeviceSize beforeRetained = t->retainedBytes;
-            recordTouched(s, t->id, beforeRetained);
-            filterLoop(t);
-            pruneCancelledRetains(*t, resourceLock.proof(), s.retains, retainStart);
-            s.retainedDelta += retainedDiff(t->retainedBytes, beforeRetained);
+            withTrackerForBind(ds, clockSlot, *t, [&](LockProof<TrackerLock> tProof) {
+                const VkDeviceSize beforeRetained = t->retainedBytes;
+                recordTouched(s, t->id, beforeRetained);
+                filterLoop(t);
+                pruneCancelledRetains(*t, tProof, s.retains, retainStart);
+                s.retainedDelta += retainedDiff(t->retainedBytes, beforeRetained);
+            });
         } else {
             filterLoop(nullptr);
         }
@@ -874,8 +930,8 @@ FilterCounts filterImageBinds(DeviceState& ds, const VkBindSparseInfo& in, VkBin
     return res;
 }
 
-FilterCounts filterOpaqueBinds(const VkBindSparseInfo& in, VkBindSparseInfo& out, Scratch& s,
-                               size_t trackerBase) {
+FilterCounts filterOpaqueBinds(DeviceState& ds, ClockSlot clockSlot, const VkBindSparseInfo& in,
+                               VkBindSparseInfo& out, Scratch& s, size_t trackerBase) {
     FilterCounts res;
     if (in.imageOpaqueBindCount == 0) return res;
     const auto infoStart = static_cast<uint32_t>(s.opaqueInfos.size());
@@ -908,9 +964,10 @@ FilterCounts filterOpaqueBinds(const VkBindSparseInfo& in, VkBindSparseInfo& out
             }
         };
         if (t && bi.bindCount != 0) {
-            TaggedLock resourceLock(t->mtx);
-            recordTouched(s, t->id, t->retainedBytes);
-            filterLoop(t);
+            withTrackerForBind(ds, clockSlot, *t, [&](LockProof<TrackerLock>) {
+                recordTouched(s, t->id, t->retainedBytes);
+                filterLoop(t);
+            });
         } else {
             filterLoop(t);
         }
@@ -934,30 +991,33 @@ FilterCounts filterOpaqueBinds(const VkBindSparseInfo& in, VkBindSparseInfo& out
     return res;
 }
 
-void noteOpaqueBinds(const VkBindSparseInfo& in, const Scratch& s, size_t trackerBase) {
+void noteOpaqueBinds(DeviceState& ds, ClockSlot clockSlot, const VkBindSparseInfo& in,
+                     const Scratch& s, size_t trackerBase) {
     for (uint32_t j = 0; j < in.imageOpaqueBindCount; ++j) {
         const VkSparseImageOpaqueMemoryBindInfo& bi = in.pImageOpaqueBinds[j];
         if (bi.bindCount == 0) continue;
         Tracker* t = s.opaqueTrackers[trackerBase + j];
         if (!t) continue;
-        TaggedLock tlk(t->mtx);
-        for (uint32_t k = 0; k < bi.bindCount; ++k)
-            t->noteOpaqueBind(bi.pBinds[k].memory);
+        withTrackerForBind(ds, clockSlot, *t, [&](LockProof<TrackerLock>) {
+            for (uint32_t k = 0; k < bi.bindCount; ++k)
+                t->noteOpaqueBind(bi.pBinds[k].memory);
+        });
     }
 }
 
-void invalidateDeviceGroupBatch(DeviceState& ds, const VkBindSparseInfo& in, Scratch& s,
-                                size_t bufBase, size_t imgBase, size_t opaqueBase) {
+void invalidateDeviceGroupBatch(DeviceState& ds, ClockSlot clockSlot, const VkBindSparseInfo& in,
+                                Scratch& s, size_t bufBase, size_t imgBase, size_t opaqueBase) {
     auto invalidateWithBinds = [&]<typename BindT>(Tracker* t, std::span<const BindT> binds) {
         if (!t) return;
-        TaggedLock tlk(t->mtx);
-        const VkDeviceSize before = t->retainedBytes;
-        recordTouched(s, t->id, before);
-        t->invalidateAll();
-        ds.stats.resTrackerInvalidations.fetch_add(1, std::memory_order_relaxed);
-        s.retainedDelta += retainedDiff(t->retainedBytes, before);
-        for (const BindT& b : binds)
-            t->noteUntrackedBind(b.memory);
+        withTrackerForBind(ds, clockSlot, *t, [&](LockProof<TrackerLock>) {
+            const VkDeviceSize before = t->retainedBytes;
+            recordTouched(s, t->id, before);
+            t->invalidateAll();
+            ds.stats.resTrackerInvalidations.fetch_add(1, std::memory_order_relaxed);
+            s.retainedDelta += retainedDiff(t->retainedBytes, before);
+            for (const BindT& b : binds)
+                t->noteUntrackedBind(b.memory);
+        });
     };
     for (uint32_t j = 0; j < in.bufferBindCount; ++j)
         invalidateWithBinds(s.bufTrackers[bufBase + j],
@@ -967,12 +1027,13 @@ void invalidateDeviceGroupBatch(DeviceState& ds, const VkBindSparseInfo& in, Scr
         invalidateWithBinds(s.imgTrackers[imgBase + j],
                             std::span<const VkSparseImageMemoryBind>{in.pImageBinds[j].pBinds,
                                                                      in.pImageBinds[j].bindCount});
-    noteOpaqueBinds(in, s, opaqueBase);
+    noteOpaqueBinds(ds, clockSlot, in, s, opaqueBase);
 }
 
 // Marks every distinct memory the batch touches so a later free is quarantined,
 // locking once per 16 handles.
-void markBatchMemories(DeviceState& ds, std::span<const VkBindSparseInfo> infos) {
+void markBatchMemories(DeviceState& ds, std::span<const VkBindSparseInfo> infos)
+    VKT_EXCLUDES(ds.mem.mtx) {
     VkDeviceMemory last = VK_NULL_HANDLE;
     std::array<VkDeviceMemory, kMemoryMarkBatchSize> batch{};
     size_t batchCount = 0;
@@ -1004,10 +1065,17 @@ void markBatchMemories(DeviceState& ds, std::span<const VkBindSparseInfo> infos)
     flush();
 }
 
-void recycleReleaseFenceLocked(DeviceState& ds, LockProof<DeviceLock> devProof,
-                               PendingRelease& pr) {
+void recycleReleaseFenceLocked(DeviceState& ds, LockProof<DeviceLock> devProof, PendingRelease& pr)
+    VKT_REQUIRES(ds.mtx) {
     if (pr.fence) ds.sparse.freeReleaseFences.push_back(std::move(pr.fence));
     if (!pr.fenceSignaled) {
+        for (TrackerId tid : pr.trackerIds) {
+            auto tit = ds.sparse.trackerById.find(tid);
+            if (tit == ds.sparse.trackerById.end()) continue;
+            Tracker& t = *tit->second;
+            TaggedLock tlk(t.mtx, devProof);
+            if (t.releasePending > 0 && --t.releasePending == 0) t.releasePendingQueue.reset();
+        }
         subBusyHandlesLocked(ds.sparse.releaseBusyBuffers, pr.bufferKeys);
         subBusyHandlesLocked(ds.sparse.releaseBusyImages, pr.imageKeys);
         pr.bufferKeys.clear();
@@ -1021,7 +1089,7 @@ void recycleReleaseFenceLocked(DeviceState& ds, LockProof<DeviceLock> devProof,
 // Resolves already-created trackers under a shared reader lock when no release
 // unbind or deferred destroy is pending; returns false to fall back to ds.mtx.
 bool resolveTrackersFast(DeviceState& ds, std::span<const VkBindSparseInfo> infos, bool hasTrackers,
-                         Scratch& s) {
+                         Scratch& s) VKT_EXCLUDES(ds.sparse.trackerMtx) {
     if (ds.sparse.releaseBusyCount.load(std::memory_order_acquire) != 0 ||
         loadRelaxed(ds.deferredDestroyCount) != 0)
         return false;
@@ -1080,7 +1148,8 @@ bool prepareAndReserveScratch(std::span<const VkBindSparseInfo> infos, Scratch& 
 }
 
 bool resolveBatchTrackers(DeviceState& ds, ClockSlot clockSlot,
-                          std::span<const VkBindSparseInfo> infos, bool hasTrackers, Scratch& s) {
+                          std::span<const VkBindSparseInfo> infos, bool hasTrackers, Scratch& s)
+    VKT_EXCLUDES(ds.mtx, ds.sparse.trackerMtx) {
     if (resolveTrackersFast(ds, infos, hasTrackers, s)) return true;
 
     s.bufTrackers.clear();
@@ -1211,6 +1280,18 @@ void finalizeReleaseSubmitLocked(DeviceState& ds, LockProof<DeviceLock> devProof
     VKT_REQUIRES(ds.mtx) {
     if (ds.sparse.activeReleaseSubmits > 0) ds.sparse.activeReleaseSubmits--;
     if (res == VK_SUCCESS) {
+        for (TrackerId tid : r.trackerIds) {
+            auto tit = ds.sparse.trackerById.find(tid);
+            if (tit == ds.sparse.trackerById.end()) continue;
+            Tracker& t = *tit->second;
+            TaggedLock tlk(t.mtx, devProof);
+            if (t.releaseSubmitting > 0) t.releaseSubmitting--;
+            if (t.releasePending == 0)
+                t.releasePendingQueue = clockSlot;
+            else if (t.releasePendingQueue != clockSlot)
+                t.releasePendingQueue.reset();
+            t.releasePending++;
+        }
         PendingRelease pr;
         if (!ds.sparse.freePendingReleases.empty()) {
             pr = std::move(ds.sparse.freePendingReleases.back());
@@ -1242,6 +1323,7 @@ void finalizeReleaseSubmitLocked(DeviceState& ds, LockProof<DeviceLock> devProof
             if (tit == ds.sparse.trackerById.end()) continue;
             Tracker* t = tit->second;
             TaggedLock tlk(t->mtx, devProof);
+            if (t->releaseSubmitting > 0) t->releaseSubmitting--;
             const VkDeviceSize prev = t->retainedBytes;
             t->invalidateAll();
             ds.stats.resTrackerInvalidations.fetch_add(1, std::memory_order_relaxed);
@@ -1329,11 +1411,11 @@ VkResult dQueueBindSparse(DeviceState& ds, VkQueue queue, ClockSlot clockSlot,
         VkBindSparseInfo& out = s.infos[i];
         out = in;
         if (hasDeviceGroupBindInfo(in)) {
-            invalidateDeviceGroupBatch(ds, in, s, bufBase, imgBase, opaqueBase);
+            invalidateDeviceGroupBatch(ds, clockSlot, in, s, bufBase, imgBase, opaqueBase);
         } else {
-            const FilterCounts bf = filterBufferBinds(ds, in, out, s, bufBase);
-            const FilterCounts imf = filterImageBinds(ds, in, out, s, imgBase);
-            const FilterCounts opf = filterOpaqueBinds(in, out, s, opaqueBase);
+            const FilterCounts bf = filterBufferBinds(ds, clockSlot, in, out, s, bufBase);
+            const FilterCounts imf = filterImageBinds(ds, clockSlot, in, out, s, imgBase);
+            const FilterCounts opf = filterOpaqueBinds(ds, clockSlot, in, out, s, opaqueBase);
             dropped += bf.dropped + imf.dropped + opf.dropped;
             coalesced += bf.coalesced + imf.coalesced + opf.coalesced;
             infoMerged = infoMerged || bf.infoMerged || imf.infoMerged || opf.infoMerged;

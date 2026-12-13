@@ -387,6 +387,15 @@ struct alignas(64) QueueTsContext {
             ds.vkDisp);
         if (cbRes.result != vk::Result::eSuccess || cbRes.value.size() < kSlots * 2) return false;
 
+        // Stamp the loader dispatch table onto layer-owned command buffers so downstream layers
+        // (such as validation layers) can resolve the parent VkDevice dispatch key.
+        if (ds.setDeviceLoaderData && std::ranges::any_of(cbRes.value, [&](vk::CommandBuffer cb) {
+                return ds.setDeviceLoaderData(ds.device, static_cast<VkCommandBuffer>(cb)) !=
+                       VK_SUCCESS;
+            })) {
+            return false;
+        }
+
         beginCbs.resize(kSlots, VK_NULL_HANDLE);
         endCbs.resize(kSlots, VK_NULL_HANDLE);
         slots.resize(kSlots);

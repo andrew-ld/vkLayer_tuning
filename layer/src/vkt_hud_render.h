@@ -154,7 +154,7 @@ class HudFrameMailbox {
 public:
     HudRenderedFrame& writeBuffer() { return slots_[writeIdx_]; }
 
-    void publishWriteBuffer() {
+    void publishWriteBuffer() VKT_EXCLUDES(swapMtx_) {
         TaggedLock lk(swapMtx_);
         const uint64_t nextSeq = readySeq_.load(std::memory_order_relaxed) + 1;
         slots_[writeIdx_].seq = nextSeq;
@@ -162,7 +162,8 @@ public:
         readySeq_.store(nextSeq, std::memory_order_release);
     }
 
-    [[nodiscard]] std::optional<HudFrameLease> tryAcquireLatest(uint64_t lastSeenSeq) {
+    [[nodiscard]] std::optional<HudFrameLease> tryAcquireLatest(uint64_t lastSeenSeq)
+        VKT_EXCLUDES(swapMtx_) {
         if (readySeq_.load(std::memory_order_acquire) == lastSeenSeq) return std::nullopt;
         auto readGuard = readIdx_.lock();
         {
@@ -194,12 +195,12 @@ public:
     HudRenderThread(const HudRenderThread&) = delete;
     HudRenderThread& operator=(const HudRenderThread&) = delete;
 
-    void start(Millis refreshInterval);
-    void stop();
-    void setActive(bool enabled);
+    void start(Millis refreshInterval) VKT_EXCLUDES(stateMtx_);
+    void stop() VKT_EXCLUDES(stateMtx_);
+    void setActive(bool enabled) VKT_EXCLUDES(stateMtx_);
 
-    void setTarget(const HudRenderTarget& target);
-    void updateMetrics(const HudMetricsSnapshot& metrics);
+    void setTarget(const HudRenderTarget& target) VKT_EXCLUDES(stateMtx_);
+    void updateMetrics(const HudMetricsSnapshot& metrics) VKT_EXCLUDES(stateMtx_);
 
     [[nodiscard]] std::optional<HudFrameLease> tryAcquireLatest(uint64_t lastSeenSeq) {
         return mailbox_.tryAcquireLatest(lastSeenSeq);

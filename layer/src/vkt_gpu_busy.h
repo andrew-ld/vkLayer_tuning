@@ -97,17 +97,18 @@ public:
 
     VkResult submitV1(DeviceState& ds, VkQueue queue, uint32_t queueFamily, uint32_t submitCount,
                       const VkSubmitInfo* pSubmits, VkFence fence,
-                      const SafetySignal& safetySig = {});
+                      const SafetySignal& safetySig = {}) VKT_EXCLUDES(mtx_);
 
     VkResult submitV2(DeviceState& ds, VkQueue queue, uint32_t queueFamily, uint32_t submitCount,
                       const VkSubmitInfo2* pSubmits, VkFence fence, PFN_vkQueueSubmit2 fn,
-                      const SafetySignal& safetySig = {});
+                      const SafetySignal& safetySig = {}) VKT_EXCLUDES(mtx_);
 
     // Non-blocking userspace poll of all tracked queues via GetQueryPoolResults(WITH_AVAILABILITY).
-    void harvest(DeviceState& ds, const CalibratedClock& clock, std::vector<GpuSubmitSample>& out);
+    void harvest(DeviceState& ds, const CalibratedClock& clock, std::vector<GpuSubmitSample>& out)
+        VKT_EXCLUDES(mtx_);
 
     // Waits device idle (if any queues were instrumented) and destroys all Vulkan objects.
-    void destroy(DeviceState& ds);
+    void destroy(DeviceState& ds) VKT_EXCLUDES(mtx_);
 
     uint64_t droppedSubmits() const { return droppedSubmits_.load(std::memory_order_relaxed); }
 
@@ -117,7 +118,8 @@ private:
     };
 
     QueueTsContext* findQueueCtx(VkQueue queue) const;
-    QueueTsContext* getOrCreateQueueCtx(DeviceState& ds, VkQueue queue, uint32_t queueFamily);
+    QueueTsContext* getOrCreateQueueCtx(DeviceState& ds, VkQueue queue, uint32_t queueFamily)
+        VKT_EXCLUDES(mtx_);
 
     std::atomic<bool> enabled_{false};
     std::atomic<uint32_t> activeVrrSwapchains_{0};
